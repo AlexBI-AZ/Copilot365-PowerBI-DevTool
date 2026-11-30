@@ -1,6 +1,6 @@
 Read both attached exports, {report} and {model}. Use the request I type in this chat to propose changes to this Power BI project.
 
-Return one plain UTF-8 text reply. Put this exact header on the first line:
+Provide one downloadable UTF-8 text file named pbip_changes.txt if file creation is available. Otherwise, return its contents as plain text. Put this exact header on the first line of the file:
 
 {header}
 

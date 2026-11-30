@@ -434,6 +434,12 @@ class Response:
     operations: list
 
 
+def skip_blank_lines(lines, cursor):
+    while cursor < len(lines) and not lines[cursor].strip():
+        cursor += 1
+    return cursor
+
+
 def parse_response(path, *, patch_version=None, raw=None):
     try:
         if raw is None:
@@ -473,12 +479,20 @@ def parse_response(path, *, patch_version=None, raw=None):
         cursor += 3
     blocks, operations, seen = {}, [], set()
     while cursor < len(lines):
+        if patch:
+            cursor = skip_blank_lines(lines, cursor)
+            if cursor == len(lines):
+                break
         directive = lines[cursor]
         cursor += 1
-        if directive == TAG + "FINISH" and cursor == len(lines):
-            return Response(header, index, blocks, operations)
+        if directive == TAG + "FINISH":
+            remaining = skip_blank_lines(lines, cursor) if patch else cursor
+            if remaining == len(lines):
+                return Response(header, index, blocks, operations)
+            raise RoundtripError(f"Unexpected content after @@PBIP FINISH in {path.name} at line {remaining + 1}.")
         if not directive.startswith(TAG):
-            raise RoundtripError(f"Expected a block directive in {path.name} at line {cursor}.")
+            raise RoundtripError(f"Expected an @@PBIP file operation or FINISH in {path.name} at line {cursor}. "
+                                 "Save the changes-only text from Copilot.")
         op, _, argument = directive[len(TAG):].partition(" ")
         if op not in ({"ADD", "REPLACE", "DELETE", "RENAME"} if patch else {"REPLACE", "DELETE", "RENAME"}):
             raise RoundtripError(f"Invalid block directive in {path.name} at line {cursor}.")
@@ -496,7 +510,10 @@ def parse_response(path, *, patch_version=None, raw=None):
             seen.add(key)
         if patch or op != "REPLACE":
             operations.append((op, *names))
-        rename_body = patch and op == "RENAME" and cursor < len(lines) and not lines[cursor].startswith(TAG)
+        rename_body = False
+        if patch and op == "RENAME":
+            next_line = skip_blank_lines(lines, cursor)
+            rename_body = next_line < len(lines) and not lines[next_line].startswith(TAG)
         if op not in {"ADD", "REPLACE"} and not rename_body:
             continue
         body = []

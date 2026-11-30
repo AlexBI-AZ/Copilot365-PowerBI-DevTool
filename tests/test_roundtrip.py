@@ -1,6 +1,9 @@
 import base64
+from collections import Counter
+from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -18,9 +21,9 @@ ENGINE = APP / "engine"
 sys.path.insert(0, str(ENGINE))
 
 from edit_reply import read_exports, restore_content
-from project_text import ProjectFile, RoundtripError, json_text, protect
+from project_text import ProjectFile, RoundtripError, json_text, parse_response, protect
 from report_references import layout_issues
-from roundtrip import command
+from roundtrip import REPORT_QUALITY_ADVISORIES, command, require_no_new, validator
 
 
 MODEL = "Fixture.SemanticModel/definition/"
@@ -71,6 +74,46 @@ def reply(target, identifier, operations, section=None):
 
 
 class SafetyTests(unittest.TestCase):
+    def test_review_advisories_preserve_the_schema_validation_gate(self):
+        qa = ('VISUAL_OVERLAP', 'Fixture.Report/definition/pages/id/page.json', '', '')
+        schema = ('SCHEMA_DEGRADED', 'Fixture.Report/definition/pages/id/visuals/v/visual.json', '', '')
+        with redirect_stdout(StringIO()) as log:
+            require_no_new('pbir validate --all', Counter(), Counter([qa]), advisory_codes=REPORT_QUALITY_ADVISORIES)
+            with self.assertRaisesRegex(RoundtripError, 'SCHEMA_DEGRADED'):
+                require_no_new('pbir validate --all', Counter(), Counter([qa, schema]),
+                               advisory_codes=REPORT_QUALITY_ADVISORIES)
+            with self.assertRaisesRegex(RoundtripError, 'VISUAL_OVERLAP'):
+                require_no_new('pbir validate --all', Counter(), Counter([qa]))
+        self.assertIn('VISUAL_OVERLAP', log.getvalue())
+
+    def test_pbir_validation_requests_exact_schemas_and_reports_visual_path(self):
+        base = Path('fixture')
+        report = base / 'Fixture.Report'
+        warning = {'code': 'SCHEMA_DEGRADED', 'location': 'p/v/visual.json', 'message': 'fallback'}
+        with patch('roundtrip.tool_json', return_value=({'schema_valid': True, 'warnings': [warning], 'errors': []}, 0)) as cli:
+            diagnostics, _ = validator(report, base, 'pbir', '--all')
+        self.assertIn('--allow-download-schemas', cli.call_args.args[1])
+        self.assertIn(('SCHEMA_DEGRADED', 'Fixture.Report/definition/pages/p/visuals/v/visual.json', '', 'fallback'), diagnostics)
+
+    def test_reply_accepts_blank_lines_between_operations(self):
+        header = '@@PBIP ' + json_text({'id': 'a' * 64, 'mode': 'changes', 'version': 2})
+        body = '\n  first line\n\n  second line\n'
+        raw = '\r\n'.join((header, '', ' \t', '@@PBIP REPLACE "existing.tmdl"', *body.split('\n'),
+                           '@@PBIP END', '', '@@PBIP RENAME ["old.json","new.json"]', '',
+                           '@@PBIP DELETE "unused.json"', '', '@@PBIP FINISH', ' \t', ''))
+        response = parse_response(Path('pbip_changes.txt'), patch_version=2, raw=raw.encode('utf-8'))
+        self.assertEqual(response.blocks, {'existing.tmdl': body})
+        self.assertEqual(response.operations, [('REPLACE', 'existing.tmdl'), ('RENAME', 'old.json', 'new.json'),
+                                               ('DELETE', 'unused.json')])
+
+    def test_rename_preserves_blank_lines_in_replacement_body(self):
+        header = '@@PBIP ' + json_text({'id': 'a' * 64, 'mode': 'changes', 'version': 2})
+        raw = f'{header}\n\n@@PBIP RENAME ["old.json","new.json"]\n\n{{}}\n\n@@PBIP END\n\n@@PBIP FINISH\n'
+        response = parse_response(Path('pbip_changes.txt'), patch_version=2, raw=raw.encode('utf-8'))
+        self.assertEqual(response.blocks, {'new.json': '\n{}\n'})
+        with self.assertRaisesRegex(RoundtripError, 'Unexpected content after @@PBIP FINISH'):
+            parse_response(Path('pbip_changes.txt'), patch_version=2, raw=(raw + '\nA summary\n').encode('utf-8'))
+
     def test_protected_value_must_stay_in_the_same_json_property(self):
         path = REPORT + "pages/id/visuals/id/visual.json"
         contents = {"$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json",

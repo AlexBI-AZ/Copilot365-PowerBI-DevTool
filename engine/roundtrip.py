@@ -23,6 +23,7 @@ from edit_reply import check_source, instructions, list_names, load_edits, read_
 from report_references import compare_references
 
 SCRIPTS = Path(__file__).resolve().parent
+REPORT_QUALITY_ADVISORIES = frozenset({"TOO_MANY_VISUALS", "VISUAL_LEVEL_FILTERS", "VISUAL_OVERLAP"})
 
 
 def command(name):
@@ -170,7 +171,7 @@ def validator(report, base, which, mode=""):
         entries = ((code, item) for code, group in data["diagnostics"].items() for item in group["items"])
     else:
         label = "pbir validate" + (f" {mode}" if mode else "")
-        args = ["validate", report, "--json"]
+        args = ["validate", report, "--json", "--allow-download-schemas"]
         if mode:
             args.append(mode)
         result, status = tool_json("pbir", args, base, label)
@@ -197,6 +198,9 @@ def validator(report, base, which, mode=""):
             return f"{report_relative}/definition/{loc}"
         if loc.startswith(("definition/", "StaticResources/")) or "/" not in loc:
             return f"{report_relative}/{loc}"
+        parts = loc.split("/")
+        if len(parts) == 3 and parts[-1] == "visual.json":
+            return f"{report_relative}/definition/pages/{parts[0]}/visuals/{parts[1]}/visual.json"
         return f"{report_relative}/definition/pages/{loc}"
 
     diagnostics = Counter((code, location(item), str(item.get("path", "")),
@@ -215,11 +219,17 @@ def diagnostic_lines(issues):
                      for code, file, key in sorted({issue[:3] for issue in issues}))
 
 
-def require_no_new(label, baseline, finished):
+def require_no_new(label, baseline, finished, *, advisory_codes=()):
     added = finished - baseline
+    advisories = Counter({issue: count for issue, count in added.items() if issue[0] in advisory_codes})
+    if advisories:
+        print(f"{label} reported {sum(advisories.values())} layout or presentation advisory warning(s) for review.\n"
+              f"{diagnostic_lines(advisories)}")
+        added -= advisories
     if added:
         raise RoundtripError(f"{label} reported {sum(added.values())} new diagnostic(s).\n{diagnostic_lines(added)}")
-    print(f"{label} added no diagnostics ({sum(baseline.values())} baseline, {sum(finished.values())} after).")
+    if not advisories:
+        print(f"{label} added no diagnostics ({sum(baseline.values())} baseline, {sum(finished.values())} after).")
 
 
 def target_path(root, relative):
@@ -349,7 +359,9 @@ def stage_changes(project, edits, work, support):
     compare_references(project, after, original_fields, finished_fields)
     require_no_new("powerbi-report-author validate", report_before, validator(report, work, "author")[0])
     all_after, all_data = validator(report, work, "pbir", "--all")
-    require_no_new("pbir validate --all", all_before, all_after)
+    error_codes = {item["code"] for item in all_data["errors"]}
+    require_no_new("pbir validate --all", all_before, all_after,
+                   advisory_codes=REPORT_QUALITY_ADVISORIES - error_codes)
     if all_data.get("model_loaded"):
         print(f"pbir checked {all_data.get('fields_checked', 0)} report field references.")
     if finished_fields is None:
