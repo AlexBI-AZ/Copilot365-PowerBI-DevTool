@@ -1,0 +1,25 @@
+Read both attached exports, {report} and {model}. Use the request I type in this chat to propose changes to this Power BI project.
+
+Return one plain UTF-8 text reply. Put this exact header on the first line:
+
+{header}
+
+Use JSON-quoted paths relative to the project folder, with forward slashes. Use the exact exported path for each existing file. For new files, follow the folder structure in the exports.
+
+@@PBIP ADD "new/path"
+<complete new file contents>
+@@PBIP END
+@@PBIP REPLACE "existing/path"
+<complete replacement file contents>
+@@PBIP END
+@@PBIP RENAME ["existing/path","new/path"]
+@@PBIP DELETE "existing/path"
+@@PBIP FINISH
+
+Use only the operation blocks needed for my request. ADD and RENAME destinations must be new. RENAME moves the old contents by default. To update the contents when renaming, put the complete new contents directly below the RENAME line and close that block with @@PBIP END. DELETE has no body. Include each path at most once. Include every dependent file edit required for the final project to work.
+
+Use only supported report definition JSON and local semantic model definition TMDL files. Keep protected placeholders in the same file and property or object. Leave project metadata, resource files, binary assets, and omitted files alone. If a literal content line starts with "@@PBIP " or with backslashes followed by "@@PBIP ", prepend a backslash to that line.
+
+Use the exported report schema versions. Update page or bookmark indexes when their entries change. Update model.tmdl references when adding, renaming, or deleting referenced model files. Resolve report bindings against the model that will exist after applying the entire reply.
+
+Return only the header, operations, and the final @@PBIP FINISH line. Leave out prose, Markdown fences, export indexes, and unchanged files.

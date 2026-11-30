@@ -2,9 +2,9 @@
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
-import json
+from difflib import unified_diff
 import os
+import ntpath
 from pathlib import Path
 import re
 import shutil
@@ -17,12 +17,11 @@ sys.dont_write_bytecode = True
 
 from project_text import (
     Project, RoundtripError, SECTIONS, SENSITIVE_TEXT, export_id, full_text,
-    hash_bytes, is_reparse, json_text, load_json, parse_response,
+    is_reparse, json_text, load_json,
 )
+from edit_reply import check_source, instructions, list_names, load_edits, read_exports
+from report_references import compare_references
 
-POSITION_OPTIONS = {"x": "--x", "y": "--y", "width": "--width", "height": "--height",
-                    "z": "--z", "tabOrder": "--tab-order"}
-VISUAL_PATH = re.compile(r"definition/pages/([A-Za-z0-9_-]+)/visuals/([A-Za-z0-9_-]+)/visual\.json")
 SCRIPTS = Path(__file__).resolve().parent
 
 
@@ -100,83 +99,8 @@ def do_export(project, destination):
         for path, reason in sorted(index["omitted"].items()):
             print(f"Omitted {path} ({reason}).")
     print("Unrelated neighboring files were excluded. Review the text for project-specific confidential literals before sharing.")
-
-
-def check_full(response, index, label):
-    if response.index != index:
-        raise RoundtripError(f"The full response changed the index in {label}.")
-    expected = {path for path, item in index["files"].items() if item["kind"] == "text"}
-    deleted = {item[1] for item in response.operations}
-    missing = expected - response.blocks.keys() - deleted
-    extra = response.blocks.keys() - expected
-    if missing:
-        raise RoundtripError(f"Truncated full response in {label}. Missing {list_names(missing)}.")
-    if extra:
-        raise RoundtripError(f"Unexpected file in {label}. {list_names(extra)}.")
-
-
-def list_names(values):
-    entries = sorted(values)
-    suffix = f" and {len(entries) - 8} more" if len(entries) > 8 else ""
-    return ", ".join(entries[:8]) + suffix
-
-
-def load_changes(project, exports, responses):
-    originals = {section: parse_response(exports / filename) for section, filename in SECTIONS.items()}
-    for section, response in originals.items():
-        if response.header["mode"] != "full" or response.header["section"] != section or response.operations:
-            raise RoundtripError(f"The original {SECTIONS[section]} must be an unedited full export.")
-    indexes = {key: response.index for key, response in originals.items()}
-    identifier = export_id(indexes)
-    if any(response.header["id"] != identifier for response in originals.values()):
-        raise RoundtripError("The original export files have mixed IDs or an altered index.")
-    current = project.snapshot()
-    stale = set()
-    protected = set()
-    for section, index in indexes.items():
-        now = current[section]
-        if index["project"] != now["project"]:
-            stale.add(project.entry.name)
-        for path in index["files"].keys() | now["files"].keys():
-            earlier = index["files"].get(path)
-            later = now["files"].get(path)
-            if (not isinstance(earlier, dict) or later is None
-                    or (earlier.get("sha256"), earlier.get("size")) != (later["sha256"], later["size"])):
-                stale.add(path)
-            elif earlier != later:
-                protected.add(path)
-    if stale:
-        raise RoundtripError(f"The local project changed since export. Re-export before applying. Changed paths: {list_names(stale)}.")
-    if protected:
-        raise RoundtripError(f"The export inventory uses different text protection rules. Export again for {list_names(protected)}.")
-    for section, response in originals.items():
-        check_full(response, indexes[section], SECTIONS[section])
-        for path, body in response.blocks.items():
-            if body != project.files[section][path].text:
-                raise RoundtripError(f"The original export block for {path} was edited. Use the original export directory.")
-
-    changes = {}
-    issues = []
-    seen = set()
-    for response_path in responses:
-        response = parse_response(response_path)
-        section = response.header["section"]
-        if response.header["id"] != identifier:
-            raise RoundtripError(f"Mixed export ID in {response_path.name}.")
-        if section in seen:
-            raise RoundtripError(f"More than one response was supplied for the {section} section.")
-        seen.add(section)
-        if response.header["mode"] == "full":
-            check_full(response, indexes[section], response_path.name)
-        for op in response.operations:
-            issues.append(f"Unsupported {op[0].lower()} operation for {' to '.join(op[1:])}.")
-        for path, body in response.blocks.items():
-            item = project.files[section].get(path)
-            if item is None or item.text is None:
-                issues.append(f"Unknown or inventory-only {section} path {path}.")
-            elif body != item.text:
-                changes[path] = item.restore(body, path)
-    return changes, issues
+    if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
+        print("@@DEVTOOL " + json_text({"instructions": instructions(identifier)}))
 
 
 def git_info(project, disposable):
@@ -227,87 +151,6 @@ def git_info(project, disposable):
     )
 
 
-def differences(before, after, path=()):
-    if isinstance(before, dict) and isinstance(after, dict):
-        for key in sorted(before.keys() | after.keys()):
-            if key not in before or key not in after:
-                yield (*path, key)
-            else:
-                yield from differences(before[key], after[key], (*path, key))
-    elif isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
-        for i, (left, right) in enumerate(zip(before, after)):
-            yield from differences(left, right, (*path, str(i)))
-    elif before != after or type(before) != type(after):
-        yield path
-
-
-@dataclass
-class VisualEdit:
-    path: str
-    page: str
-    visual: str
-    label: str
-    position: dict
-    requested: dict
-
-    @property
-    def summary(self):
-        values = ", ".join(f"{key} = {value}" for key, value in self.position.items())
-        return f"Set the position or size of {self.label} to {values}."
-
-
-def classify(project, changes, issues):
-    visuals, model = [], {}
-    report_prefix = project.info["report"] + "/"
-    model_prefix = (project.info["model"] + "/definition/") if project.model else ""
-    for path, text in changes.items():
-        if path.startswith(report_prefix):
-            source = project.files["report"][path]
-            if project.info["reportFormat"] != "PBIR":
-                issues.append(f"{project.info['reportFormat']} edit in {path}. The installed pbir workflow requires enhanced PBIR.")
-                continue
-            relative = path.removeprefix(report_prefix)
-            match = VISUAL_PATH.fullmatch(relative)
-            if not match:
-                if Path(path).suffix.lower() in {".json", ".pbir"}:
-                    before = load_json(source.restore(source.text, path), path)
-                    after = load_json(text, path)
-                    properties = [".".join(item) or "(document root)" for item in differences(before, after)]
-                    if properties:
-                        issues.append(f"No supported report command for {path} properties {list_names(properties)}.")
-                else:
-                    issues.append(f"No supported report command for content in {path}.")
-                continue
-            before = load_json(source.restore(source.text, path), path)
-            after = load_json(text, path)
-            page_id, visual_id = match.groups()
-            page_json = f"{report_prefix}definition/pages/{page_id}/page.json"
-            page = load_json(project.files["report"][page_json].text, page_json) if page_json in project.files["report"] else {}
-            title = None
-            try:
-                title = before["visual"]["visualContainerObjects"]["title"][0]["properties"]["text"]["expr"]["Literal"]["Value"]
-            except (TypeError, KeyError, IndexError):
-                pass
-            name = title.strip("'") if isinstance(title, str) and not SENSITIVE_TEXT.search(title) else visual_id
-            label = f"visual {name!r} ({visual_id}) on page {page.get('displayName', page_id)!r}"
-            position = {}
-            for prop in differences(before, after):
-                if (len(prop) == 2 and prop[0] == "position" and prop[1] in POSITION_OPTIONS
-                        and prop[1] in before["position"] and prop[1] in after["position"]
-                        and type(after["position"][prop[1]]) is int):
-                    position[prop[1]] = after["position"][prop[1]]
-                else:
-                    issues.append(f"No supported pbir change for {label}, property {'.'.join(prop) or '(document root)'}, in {path}.")
-            if position:
-                visuals.append(VisualEdit(path, page_id, visual_id, label, position, after))
-        elif (project.info["modelFormat"] == "TMDL" and path.startswith(model_prefix)
-              and path.endswith(".tmdl")):
-            model[path] = text
-        else:
-            issues.append(f"No supported import for {path} in {project.info['modelFormat']} project metadata.")
-    return visuals, model
-
-
 def copy_project(project, destination):
     for files in project.files.values():
         for path, item in files.items():
@@ -317,6 +160,7 @@ def copy_project(project, destination):
 
 
 def validator(report, base, which, mode=""):
+    report_relative = report.relative_to(base).as_posix()
     if which == "author":
         label = "powerbi-report-author validate"
         result, status = tool_json("powerbi-report-author", ["validate", report, "--format", "json"], base, label)
@@ -333,100 +177,211 @@ def validator(report, base, which, mode=""):
         if "schema_valid" not in result or "errors" not in result or "warnings" not in result:
             raise RoundtripError(f"{label} did not validate this report format.")
         entries = ((item["code"], item) for kind in ("errors", "warnings") for item in result[kind])
-        if not mode and (status or not result["schema_valid"] or result["errors"]):
-            codes = sorted({item.get("code", "UNKNOWN") for item in result["errors"]})
-            raise RoundtripError(f"{label} failed. Diagnostic codes: {', '.join(codes) or 'unavailable'}.")
     def relative_message(value):
         value = str(value).replace("\\", "/")
         return re.sub(re.escape(base.as_posix()), "<project>", value, flags=re.I)
 
-    diagnostics = Counter(
-        (code, relative_message(item.get("file", item.get("location", ""))),
-         relative_message(item.get("path", "")), relative_message(item.get("message", "")))
-        for code, item in entries
-    )
+    def location(item):
+        loc = relative_message(item.get("file", item.get("location", "")))
+        if not loc:
+            return report_relative
+        if loc.startswith(("<project>/", report_relative + "/")):
+            return ntpath.normpath(loc.removeprefix("<project>/")).replace("\\", "/")
+        if loc in {"report.json", "reportExtensions.json", "version.json"}:
+            return f"{report_relative}/definition/{loc}"
+        if loc == "bookmarks.json":
+            return f"{report_relative}/definition/bookmarks/{loc}"
+        if loc == "pages.json":
+            return f"{report_relative}/definition/pages/{loc}"
+        if loc.startswith(("pages/", "bookmarks/")):
+            return f"{report_relative}/definition/{loc}"
+        if loc.startswith(("definition/", "StaticResources/")) or "/" not in loc:
+            return f"{report_relative}/{loc}"
+        return f"{report_relative}/definition/pages/{loc}"
+
+    diagnostics = Counter((code, location(item), str(item.get("path", "")),
+                           relative_message(item.get("message", ""))) for code, item in entries)
+    if which == "pbir" and not mode and (status or not result["schema_valid"] or result["errors"]):
+        errors = Counter((item.get("code", "UNKNOWN"), location(item), str(item.get("path", "")), "")
+                         for item in result["errors"])
+        raise RoundtripError(f"{label} failed.\n{diagnostic_lines(errors) or report_relative}")
     if status and not diagnostics:
         raise RoundtripError(f"{label} failed without diagnostics.")
     return diagnostics, result
 
 
+def diagnostic_lines(issues):
+    return "\n".join(f"{file}: {code}" + (f" at {key}" if key and not SENSITIVE_TEXT.search(key) else "")
+                     for code, file, key in sorted({issue[:3] for issue in issues}))
+
+
 def require_no_new(label, baseline, finished):
     added = finished - baseline
     if added:
-        codes = list_names({key[0] for key in added})
-        raise RoundtripError(f"{label} reported {sum(added.values())} new diagnostic(s). Codes: {codes}.")
+        raise RoundtripError(f"{label} reported {sum(added.values())} new diagnostic(s).\n{diagnostic_lines(added)}")
     print(f"{label} added no diagnostics ({sum(baseline.values())} baseline, {sum(finished.values())} after).")
 
 
-def model_plan(project, work, support, changes):
-    native = support / "native"
-    request = support / "requested"
-    original = work / project.info["model"] / "definition"
-    shutil.copytree(original, request)
-    relative_directory = project.info["model"] + "/definition/"
-    for path, contents in changes.items():
-        (request / path.removeprefix(relative_directory)).write_text(contents, encoding="utf-8", newline="\n")
-    args = ["-NoProfile", "-File", SCRIPTS / "model_roundtrip.ps1", "-Mode", "Plan",
-            "-Original", original, "-Proposed", request, "-Output", native]
+def target_path(root, relative):
+    target = root
+    parts = relative.split("/")
+    for index, part in enumerate(parts):
+        if not target.is_dir() or is_reparse(target):
+            raise RoundtripError(f"A staging path has a linked or non-directory parent in {relative}.")
+        # The inventory excludes empty directories. Inspect actual stage entries before writing.
+        matches = [item for item in target.iterdir() if item.name.casefold() == part.casefold()]
+        if matches and (len(matches) != 1 or matches[0].name != part or is_reparse(matches[0])):
+            raise RoundtripError(f"A staging path has a case collision or link in {relative}.")
+        target /= part
+        if not matches and (target.exists() or target.is_symlink()):
+            raise RoundtripError(f"A staging path uses a filesystem alias in {relative}.")
+        if not target.exists() and index < len(parts) - 1:
+            target.mkdir()
+    return target
+
+
+def write_edits(root, edits, native=None):
+    expected = {}
+    removed_parents = set()
+    for edit in edits:
+        source = target_path(root, edit.path)
+        if edit.operation in ("DELETE", "RENAME"):
+            if native is not None and (native / edit.path).exists():
+                raise RoundtripError(f"Microsoft's model serializer retained {edit.path}. Update the model references in the batch.")
+            if not source.is_file():
+                raise RoundtripError(f"Missing staging source {edit.path}.")
+            source.unlink()
+            expected[edit.path] = None
+            removed_parents.add(source.parent)
+        if edit.text is None:
+            continue
+        relative = edit.destination or edit.path
+        target = target_path(root, relative)
+        if native is None:
+            body = edit.text.encode("utf-8")
+        else:
+            serialized = native / relative
+            if not serialized.is_file() or is_reparse(serialized):
+                raise RoundtripError(f"Microsoft's model serializer did not produce {relative}. Check the definition path and model references.")
+            body = serialized.read_bytes()
+        mode = "wb" if edit.operation == "REPLACE" else "xb"
+        if mode == "wb" and not target.is_file():
+            raise RoundtripError(f"Missing staging file {relative} for REPLACE.")
+        try:
+            with target.open(mode) as output:
+                output.write(body)
+        except OSError:
+            raise RoundtripError(f"Could not stage {edit.operation} for {relative}.") from None
+        expected[relative] = body
+    for parent in sorted(removed_parents, key=lambda path: len(path.parts), reverse=True):
+        while parent != root and parent.name != "definition" and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+    return expected
+
+
+def model_tool(mode, original, support, proposed=None, native=None, paths=(), extensions=(None, None)):
+    args = ["-NoProfile", "-File", SCRIPTS / "model_roundtrip.ps1", "-Mode", mode, "-Original", original]
+    if proposed is not None:
+        args.extend(("-Proposed", proposed))
+    if native is not None:
+        args.extend(("-Output", native))
+    for option, path in zip(("-OriginalExtensions", "-ProposedExtensions"), extensions):
+        if path is not None:
+            args.extend((option, path))
     result, code = tool_json("pwsh", args, support, "Microsoft Tabular Object Model validation")
-    if code or "error" in result:
-        raise RoundtripError(result.get("error", "The model tool could not validate the requested changes."))
-    changed = set(result["files"])
-    requested = {path.removeprefix(relative_directory) for path in changes}
-    if changed - requested:
-        raise RoundtripError(f"Model serialization maps edits to unexpected paths: {list_names(changed - requested)}.")
-    for edit in result["edits"]:
-        print(f"Change the expression of measure {edit['measure']!r} in table {edit['table']!r}.")
-    for filename in sorted(changed):
-        (original / filename).write_bytes((native / filename).read_bytes())
-    args = ["-NoProfile", "-File", SCRIPTS / "model_roundtrip.ps1", "-Mode", "Verify",
-            "-Original", original, "-Proposed", request]
-    verified, code = tool_json("pwsh", args, support, "Microsoft Tabular Object Model reload")
-    if code or verified.get("verified") is not True:
-        raise RoundtripError(verified.get("error", "Reloaded TMDL differs from the requested model."))
-    print(f"Reloaded and compared the complete TMDL model. Validated {len(result['edits'])} measure expression edit(s).")
-    return {relative_directory + filename for filename in changed}
+    if code or "error" in result or not isinstance(result.get("fields"), list):
+        locations = ", ".join(paths) if paths else original.parent.name + "/definition"
+        raise RoundtripError(f"{locations}: {result.get('error', 'The model tool could not load the model.')}")
+    return result
 
 
-def stage_changes(project, visuals, model, work, support):
+def stage_model(project, edits, work, support):
+    if not project.model or project.info["modelFormat"] != "TMDL":
+        return None, None, {}
+    relative = Path(project.info["model"]) / "definition"
+    original = work / relative
+    extension_path = project.info["report"] + "/definition/reportExtensions.json"
+    extension = project.files["report"].get(extension_path)
+    staged_extension = work / extension_path
+    old, new = None, staged_extension if staged_extension.is_file() else None
+    paths = [edit.destination or edit.path for edit in edits]
+    if (extension is not None or new is not None) and (
+            edits or extension is None or new is None or new.read_bytes() != extension.raw):
+        paths.append(extension_path)
+        if extension is not None:
+            old = support / "original-extensions.json"
+            old.write_bytes(extension.raw)
+    else:
+        new = None
+    if not edits:
+        fields = model_tool("Inspect", original, support, native=support / "validation",
+                            paths=paths, extensions=(old, new))["fields"]
+        return fields, fields, {}
+    request = support / "request"
+    native = support / "native"
+    shutil.copytree(original, request / relative)
+    write_edits(request, edits)
+    before = model_tool("Plan", original, support, request / relative, native / relative, paths, (old, new))
+    expected = write_edits(work, edits, native)
+    after = model_tool("Verify", original, support, request / relative, paths=paths)
+    if not after.get("verified"):
+        raise RoundtripError("The staged model differs from the complete proposed model.")
+    print("Microsoft's model tooling validated and reloaded the full model definition.")
+    return before["fields"], after["fields"], expected
+
+
+def stage_changes(project, edits, work, support):
     copy_project(project, work)
     report = work / project.info["report"]
     report_before = validator(report, work, "author")[0]
-    all_before, all_before_data = validator(report, work, "pbir", "--all")
+    all_before, _ = validator(report, work, "pbir", "--all")
     validator(report, work, "pbir")
-    expected = model_plan(project, work, support, model) if model else set()
-    for edit in visuals:
-        cli_path = f"{project.info['report']}/{edit.page}.Page/{edit.visual}.Visual"
-        options = [argument for key, value in edit.position.items() for argument in (POSITION_OPTIONS[key], value)]
-        result = run("pbir", ["visuals", "position", cli_path, *options], work)
-        if result.returncode:
-            raise RoundtripError(f"pbir visuals position exited {result.returncode} for {edit.label} in {edit.path}.")
-        validator(report, work, "pbir")
-        saved = load_json((work / edit.path).read_text(encoding="utf-8-sig"), edit.path)
-        mismatch = [".".join(prop) or "(document root)" for prop in differences(edit.requested, saved)]
-        if mismatch:
-            raise RoundtripError(f"pbir output differs from the requested {edit.label}. Properties: {list_names(mismatch)}.")
-        expected.add(edit.path)
-    require_no_new("powerbi-report-author validate", report_before, validator(report, work, "author")[0])
-    all_after, all_after_data = validator(report, work, "pbir", "--all")
-    require_no_new("pbir validate --all", all_before, all_after)
-    if project.model and (model or visuals) and not all_after_data.get("model_loaded"):
-        raise RoundtripError("pbir validate --all could not load the local model to verify report bindings.")
-    if all_after_data.get("fields_checked", 0) != all_before_data.get("fields_checked", 0):
-        raise RoundtripError("The number of checked report bindings changed.")
-    if all_after_data.get("model_loaded"):
-        print(f"pbir checked {all_after_data.get('fields_checked', 0)} report field references.")
-    if visuals and not project.model:
-        print("External report bindings were preserved. The external model was unavailable for local binding validation.")
+    report_edits = write_edits(work, [edit for edit in edits if edit.section == "report"])
+    for name in ("version.json", "report.json", "pages/pages.json"):
+        path = report / "definition" / name
+        if not path.is_file():
+            raise RoundtripError(f"Missing required report definition {path.relative_to(work).as_posix()}.")
+    original_fields, finished_fields, expected = stage_model(project, [edit for edit in edits if edit.section == "model"], work, support)
+    expected.update(report_edits)
+    validator(report, work, "pbir")
     after = Project(work / project.entry.name)
-    actual = set()
-    for section, files in project.files.items():
-        if files.keys() != after.files[section].keys():
-            raise RoundtripError("Tool output added or removed a project file.")
-        actual.update(path for path, obj in files.items() if obj.raw != after.files[section][path].raw)
-    if expected != actual:
-        raise RoundtripError(f"Unexpected byte changes in {list_names(actual ^ expected)}.")
-    print(f"Verified {len(actual)} changed files and {sum(len(files) for files in project.files.values()) - len(actual)} byte-identical files.")
+    compare_references(project, after, original_fields, finished_fields)
+    require_no_new("powerbi-report-author validate", report_before, validator(report, work, "author")[0])
+    all_after, all_data = validator(report, work, "pbir", "--all")
+    require_no_new("pbir validate --all", all_before, all_after)
+    if all_data.get("model_loaded"):
+        print(f"pbir checked {all_data.get('fields_checked', 0)} report field references.")
+    if finished_fields is None:
+        print("The original report bindings were preserved. A local TMDL model was unavailable for binding validation.")
+    starting = {path: item.raw for files in project.files.values() for path, item in files.items()}
+    verified = Project(work / project.entry.name)
+    actual = {path: item.raw for files in verified.files.values() for path, item in files.items()}
+    intended = starting.copy()
+    for path, body in expected.items():
+        if body is None:
+            intended.pop(path)
+        else:
+            intended[path] = body
+    mismatch = {path for path in intended.keys() | actual.keys() if intended.get(path) != actual.get(path)}
+    if mismatch:
+        raise RoundtripError(f"Unexpected staging state in {list_names(mismatch)}.")
+    print(f"Verified {len(edits)} file operation(s) and {len(starting.keys() - expected.keys())} byte-identical files.")
+
+
+def preview_edit(edit):
+    location = f"{edit.path} to {edit.destination}" if edit.destination else edit.path
+    print(f"{edit.operation} {location}")
+    if edit.before == edit.after:
+        return
+    lines = unified_diff((edit.before or "").splitlines(), (edit.after or "").splitlines(), n=1, lineterm="")
+    for index, line in enumerate(lines):
+        if index == 62:
+            print("    Additional diff lines omitted. Review the complete file in the reply.")
+            break
+        if index >= 2:
+            sanitized = "[protected value]" if SENSITIVE_TEXT.search(line) else line
+            print("    " + sanitized[:400])
 
 
 def working_identity(working):
@@ -456,9 +411,9 @@ def promote(staging, working, previous_identity):
 
 
 def do_import(project, args):
-    change_set, issues = load_changes(project, args.exports, args.response)
+    exports = read_exports(args.exports)
+    edits, review = load_edits(project, exports, args.response)
     print("The local project files match the export fingerprints.")
-    visuals, model = classify(project, change_set, issues)
     print(f"Report format {project.info['reportFormat']}. {project.info['modelDependency']} Model format {project.info['modelFormat']}.")
     if not project.root.name:
         raise RoundtripError("A project at the filesystem root has no sibling working directory.")
@@ -468,18 +423,9 @@ def do_import(project, args):
     print(f"Working directory {working}")
     status, recoverable = git_info(project, args.disposable)
     print(status)
-    if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
-        print("@@DEVTOOL " + json_text({
-            "working_entry": str(working / project.entry.name),
-            "checkpoint_required": not recoverable,
-        }))
-    for edit in visuals:
-        print(edit.summary)
-    if issues:
-        raise RoundtripError("\n".join(issues))
-    if not visuals and not model:
-        print("There are no supported definition changes to apply.")
     if args.action == "apply":
+        if args.review_token != review:
+            raise RoundtripError("The Copilot replies or original exports changed after preview. Preview them again before applying.")
         if previous_identity is not None and not args.replace_working:
             raise RoundtripError("A sibling working copy already exists. Ask the user whether to use it.")
         if not recoverable and not args.checkpoint_reviewed:
@@ -489,27 +435,34 @@ def do_import(project, args):
             print("A sibling working copy already exists and requires a decision before apply.")
         if not recoverable:
             print("Remote recovery is unverified. A checkpoint decision is required before apply.")
+    if not edits and args.action == "apply":
+        raise RoundtripError("The replies contain no definition changes to apply.")
     if project.info["reportFormat"] != "PBIR":
         raise RoundtripError(f"The installed validators cannot validate this {project.info['reportFormat']} project for handoff.")
+    for edit in edits:
+        preview_edit(edit)
     original_indexes = project.snapshot()
     with tempfile.TemporaryDirectory(prefix="pbip-roundtrip-") as support_path:
         support = Path(support_path)
         if args.action == "preview":
             work = support / "project"
             work.mkdir()
-            stage_changes(project, visuals, model, work, support)
-            print("Preview succeeded. The installed tools applied the change set in a temporary project.")
+            stage_changes(project, edits, work, support)
+            print("Preview succeeded. The installed tools validated the complete change set in a temporary project.")
         else:
             with tempfile.TemporaryDirectory(prefix=".pbip-roundtrip-", dir=working.parent) as transaction:
                 work = Path(transaction) / "project"
                 work.mkdir()
-                stage_changes(project, visuals, model, work, support)
+                stage_changes(project, edits, work, support)
                 if export_id(Project(project.entry).snapshot()) != export_id(original_indexes):
                     raise RoundtripError("The source changed during staging. No working copy was promoted.")
                 promote(work, working, previous_identity)
             print(f"Validated working entry point {working / project.entry.name}")
-            if visuals:
-                print(f"Render these page IDs through the Power BI Desktop Bridge before handoff: {list_names({edit.page for edit in visuals})}.")
+    if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
+        print("@@DEVTOOL " + json_text({"working_entry": str(working / project.entry.name),
+                                         "checkpoint_required": not recoverable, "review_token": review}))
+    elif args.action == "preview":
+        print(f"Review token {review}")
 
 
 def main():
@@ -518,13 +471,17 @@ def main():
     export = sub.add_parser("export")
     export.add_argument("project", type=Path)
     export.add_argument("--out", type=Path, required=True)
+    prompt = sub.add_parser("instructions", help="Print the instructions for a matching original export pair.")
+    prompt.add_argument("project", type=Path)
+    prompt.add_argument("--exports", type=Path, required=True)
     for action in ("preview", "apply"):
         cmd = sub.add_parser(action)
         cmd.add_argument("project", type=Path)
         cmd.add_argument("--exports", type=Path, required=True, help="Directory containing the two original files.")
-        cmd.add_argument("--response", action="append", type=Path, default=[], help="One full or changes-only response per section.")
+        cmd.add_argument("--response", action="append", type=Path, default=[], help="A changes-only reply or a legacy section reply.")
         cmd.add_argument("--disposable", action="store_true", help="The user explicitly identified this test project as disposable.")
         if action == "apply":
+            cmd.add_argument("--review-token", required=True, help="The token from the successful preview of these replies.")
             cmd.add_argument("--checkpoint-reviewed", action="store_true",
                              help="The user explicitly resolved the checkpoint decision.")
             cmd.add_argument("--replace-working", action="store_true",
@@ -534,6 +491,14 @@ def main():
         project = Project(args.project)
         if args.action == "export":
             do_export(project, args.out)
+        elif args.action == "instructions":
+            exports = read_exports(args.exports)
+            check_source(project, exports)
+            prompt_text = instructions(exports.identifier)
+            if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
+                print("@@DEVTOOL " + json_text({"instructions": prompt_text}))
+            else:
+                print(prompt_text, end="")
         else:
             do_import(project, args)
         return 0

@@ -1,8 +1,10 @@
 param(
-    [Parameter(Mandatory)] [ValidateSet('Plan', 'Verify')] [string] $Mode,
+    [Parameter(Mandatory)] [ValidateSet('Inspect', 'Plan', 'Verify')] [string] $Mode,
     [Parameter(Mandatory)] [string] $Original,
-    [Parameter(Mandatory)] [string] $Proposed,
-    [string] $Output
+    [string] $Proposed,
+    [string] $Output,
+    [string] $OriginalExtensions,
+    [string] $ProposedExtensions
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,59 +21,108 @@ function Import-Model([string] $Path, [string] $Label) {
     } catch {
         # Native exceptions can contain source expressions or credentials.
         $detail = $_.Exception
-        while ($detail.InnerException) { $detail = $detail.InnerException }
         $location = ''
-        if ($detail.LineNumber -is [int]) {
-            $location = ' at line ' + $detail.LineNumber
+        while ($detail) {
+            foreach ($property in 'Document', 'DocumentName', 'FileName', 'FilePath') {
+                $name = $detail.$property
+                if ($name -is [string] -and $name -match '^[\p{L}\p{N} _.,()''/\\:\-]+\.tmdl$') {
+                    if ([IO.Path]::IsPathRooted($name)) { $name = [IO.Path]::GetRelativePath($Path, $name) }
+                    if ($name -notmatch '(^|[/\\])\.\.([/\\]|$)') {
+                        $location = ' in ' + $name.Replace('\', '/')
+                        break
+                    }
+                }
+            }
+            if ($detail.LineNumber -is [int]) { $location += ' at line ' + $detail.LineNumber }
+            if ($location -or -not $detail.InnerException) { break }
+            $detail = $detail.InnerException
         }
         throw [ArgumentException]::new("Microsoft's TMDL parser rejected the $Label model$location ($($detail.GetType().Name)).")
     }
 }
 
-function Get-DefinitionFiles([string] $Folder) {
-    $files = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-    foreach ($file in Get-ChildItem -LiteralPath $Folder -Recurse -File -Filter '*.tmdl') {
-        $relative = [IO.Path]::GetRelativePath($Folder, $file.FullName).Replace('\', '/')
-        $files.Add($relative, (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)
-    }
-    return $files
-}
-
-function Compare-DefinitionFiles($Before, $After) {
-    $paths = @($Before.Keys) + @($After.Keys)
-    foreach ($path in $paths | Sort-Object -CaseSensitive -Unique) {
-        if (-not $Before.ContainsKey($path) -or -not $After.ContainsKey($path) -or $Before[$path] -cne $After[$path]) {
-            $path
+function Get-FieldInventory($Database) {
+    foreach ($table in $Database.Model.Tables) {
+        @{
+            name = $table.Name
+            columns = @($table.Columns | ForEach-Object Name)
+            measures = @($table.Measures | ForEach-Object Name)
+            hierarchies = @($table.Hierarchies | ForEach-Object {
+                @{ name = $_.Name; levels = @($_.Levels | ForEach-Object Name) }
+            })
         }
     }
 }
 
-function Get-MeasureErrors($Server, $Database, [string] $Label) {
-    # This isolated engine transaction saves metadata only. It never requests refresh or runs a DAX query.
+function Get-ValidationModel($Database, [string] $Extensions) {
+    if (-not $Extensions) { return $Database }
     $copy = $Database.Clone()
-    $copy.Name = $copy.ID = $Label
-    $Server.Databases.Add($copy)
-    try {
-        $copy.Update('ExpandFull')
-        $Server.Refresh()
-    } catch {
-        throw [ArgumentException]::new("The local Analysis Services engine rejected the $Label model metadata. Check measure dependencies and model compatibility.")
+    $existing = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($table in $copy.Model.Tables) {
+        foreach ($measure in $table.Measures) { [void]$existing.Add($measure.Name) }
     }
-    $issues = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-    foreach ($table in $Server.Databases[$Label].Model.Tables) {
-        foreach ($measure in $table.Measures) {
-            if ($measure.ErrorMessage -or $measure.State.ToString().EndsWith('Error')) {
-                $key = ConvertTo-Json -Compress -InputObject @($table.Name, $measure.Name)
-                $issues.Add($key, "$($measure.State):$($measure.ErrorMessage)")
+    $definition = Get-Content -LiteralPath $Extensions -Raw -Encoding utf8 | ConvertFrom-Json
+    foreach ($entity in $definition.entities) {
+        $table = $copy.Model.Tables.Find($entity.name)
+        if (-not $table) { continue }
+        foreach ($item in $entity.measures) {
+            if ($item.name -isnot [string] -or $item.expression -isnot [string] -or -not $existing.Add($item.name)) {
+                continue
+            }
+            $measure = [Microsoft.AnalysisServices.Tabular.Measure]@{Name=$item.name; Expression=$item.expression}
+            [void]$table.Measures.Add($measure)
+        }
+    }
+    return $copy
+}
+
+function Get-ModelObjects($Database) {
+    foreach ($table in $Database.Model.Tables) {
+        foreach ($kind in 'Measures', 'Columns', 'Partitions') {
+            foreach ($item in $table.$kind) {
+                $expression = if ($kind -eq 'Partitions') { $item.Source.Expression } else { $item.Expression }
+                $key = ConvertTo-Json -Compress -InputObject @($table.Name, $kind, $item.Name)
+                @{ Key = $key; Object = $item; Expression = $expression }
             }
         }
+        foreach ($item in $table.CalculationGroup.CalculationItems) {
+            $key = ConvertTo-Json -Compress -InputObject @($table.Name, 'CalculationItems', $item.Name)
+            @{ Key = $key; Object = $item; Expression = $item.Expression }
+        }
     }
-    return $issues
+    foreach ($kind in 'Functions', 'Relationships') {
+        foreach ($item in $Database.Model.$kind) {
+            $key = ConvertTo-Json -Compress -InputObject @('', $kind, $item.Name)
+            @{ Key = $key; Object = $item; Expression = $item.Expression }
+        }
+    }
 }
 
-function Test-MeasureDependencies($Before, $After, $Edits, [string] $Bin, [string] $Folder) {
+function Get-ModelErrors($Server, $Database, [string] $Label) {
+    # The isolated engine saves metadata without running queries or refreshing data.
+    $copy = $Database.Clone()
+    $copy.Name = $copy.ID = $Label
+    [void]$Server.Databases.Add($copy)
+    try {
+        [void]$copy.Update('ExpandFull')
+        [void]$Server.Refresh()
+    } catch {
+        throw [ArgumentException]::new("The local Analysis Services engine rejected the $Label model metadata. Check model dependencies and compatibility.")
+    }
+    $issues = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in Get-ModelObjects $Server.Databases[$Label]) {
+        $item = $entry.Object
+        if ($item.ErrorMessage -or ($item.State -and $item.State.ToString().EndsWith('Error'))) {
+            $issues.Add($entry.Key, "$($item.State):$($item.ErrorMessage)")
+        }
+    }
+    return ,$issues
+}
+
+function Test-ModelDependencies($Before, $After, [string] $Bin, [string] $Folder) {
     [void](New-Item -ItemType Directory -Path $Folder)
     $escaped = [Security.SecurityElement]::Escape($Folder)
+    # Match Desktop's data-source-reference mode for Power BI model metadata.
     @"
 <ConfigurationSettings>
 <DataDir>$escaped</DataDir><TempDir>$escaped</TempDir><LogDir>$escaped</LogDir><BackupDir>$escaped</BackupDir>
@@ -79,6 +130,7 @@ function Test-MeasureDependencies($Before, $After, $Edits, [string] $Bin, [strin
 <PrivateProcess>$PID</PrivateProcess><InstanceVisible>0</InstanceVisible><CleanDataFolderOnStartup>1</CleanDataFolderOnStartup>
 <Network><ListenOnlyOnLocalConnections>1</ListenOnlyOnLocalConnections><ListenOnTCPConnections>1</ListenOnTCPConnections></Network>
 <TMCompatibilitySKU>0</TMCompatibilitySKU><ServerLocation>0</ServerLocation>
+<Feature><DataSourceReferenceEnabled>2</DataSourceReferenceEnabled></Feature>
 <Security><RequireClientAuthentication>1</RequireClientAuthentication></Security>
 </ConfigurationSettings>
 "@ | Set-Content -LiteralPath (Join-Path $Folder 'msmdsrv.ini') -Encoding utf8
@@ -107,13 +159,17 @@ function Test-MeasureDependencies($Before, $After, $Edits, [string] $Bin, [strin
         }
         $server = [Microsoft.AnalysisServices.Tabular.Server]::new()
         $server.Connect("Data Source=localhost:$port;Timeout=30")
-        $baseline = Get-MeasureErrors $server $Before 'baseline'
-        $finished = Get-MeasureErrors $server $After 'proposed'
-        $touched = @($Edits | ForEach-Object { ConvertTo-Json -Compress -InputObject @($_.table, $_.measure) })
-        foreach ($key in $finished.Keys) {
-            if ($key -cin $touched -or -not $baseline.ContainsKey($key) -or $baseline[$key] -cne $finished[$key]) {
+        $baseline = Get-ModelErrors $server $Before 'baseline'
+        $finished = Get-ModelErrors $server $After 'proposed'
+        $expressions = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in Get-ModelObjects $Before) { $expressions.Add($entry.Key, $entry.Expression) }
+        foreach ($entry in Get-ModelObjects $After) {
+            $key = $entry.Key
+            if ($finished.ContainsKey($key) -and (-not $baseline.ContainsKey($key) -or
+                    $baseline[$key] -cne $finished[$key] -or $expressions[$key] -cne $entry.Expression)) {
                 $parts = ConvertFrom-Json -InputObject $key -NoEnumerate
-                throw [ArgumentException]::new("The local engine could not resolve the expression for measure '$($parts[1])' in table '$($parts[0])'.")
+                $owner = if ($parts[0]) { " in table '$($parts[0])'" } else { '' }
+                throw [ArgumentException]::new("The local engine rejected $($parts[1]) object '$($parts[2])'$owner.")
             }
         }
     } finally {
@@ -136,47 +192,31 @@ try {
     }
     [void][Reflection.Assembly]::LoadFrom($dll)
     $before = Import-Model $Original 'original'
+    if ($Mode -eq 'Inspect') {
+        if ($OriginalExtensions -or $ProposedExtensions) {
+            Test-ModelDependencies (Get-ValidationModel $before $OriginalExtensions) `
+                (Get-ValidationModel $before $ProposedExtensions) $bin "$Output-engine"
+        }
+        Write-Result @{ fields = @(Get-FieldInventory $before) }
+        exit 0
+    }
     $wanted = Import-Model $Proposed 'proposed'
     $serializer = [Microsoft.AnalysisServices.Tabular.TmdlSerializer]
     if ($Mode -eq 'Verify') {
         if ($serializer::SerializeDatabase($before) -cne $serializer::SerializeDatabase($wanted)) {
             throw [ArgumentException]::new('The model reloaded from the staged files differs from the requested model.')
         }
-        Write-Result @{ verified = $true }
+        Write-Result @{ verified = $true; fields = @(Get-FieldInventory $before) }
         exit 0
     }
 
-    $edited = $before.Clone()
-    $edits = @(
-        foreach ($table in $before.Model.Tables) {
-            $targetTable = $wanted.Model.Tables.Find($table.Name)
-            if (-not $targetTable) { continue }
-            foreach ($measure in $table.Measures) {
-                $target = $targetTable.Measures.Find($measure.Name)
-                if ($target -and $measure.Expression -cne $target.Expression) {
-                    $edited.Model.Tables[$table.Name].Measures[$measure.Name].Expression = $target.Expression
-                    @{ table = $table.Name; measure = $measure.Name }
-                }
-            }
-        }
-    )
-
-    if ($serializer::SerializeDatabase($edited) -cne $serializer::SerializeDatabase($wanted)) {
-        $requestedPath = "$Output-requested"
-        $serializer::SerializeDatabaseToFolder($edited, $Output)
-        $serializer::SerializeDatabaseToFolder($wanted, $requestedPath)
-        $otherFiles = @(Compare-DefinitionFiles (Get-DefinitionFiles $Output) (Get-DefinitionFiles $requestedPath))
-        $location = if ($otherFiles) { ' in ' + ($otherFiles -join ', ') } else { '' }
-        throw [ArgumentException]::new("Unsupported model change$location. This importer supports expression changes to existing measures.")
+    if ($OriginalExtensions -or $ProposedExtensions -or
+            $serializer::SerializeDatabase($before) -cne $serializer::SerializeDatabase($wanted)) {
+        Test-ModelDependencies (Get-ValidationModel $before $OriginalExtensions) `
+            (Get-ValidationModel $wanted $ProposedExtensions) $bin "$Output-engine"
     }
-    if ($edits.Count -gt 0) {
-        Test-MeasureDependencies $before $edited $edits $bin "$Output-engine"
-    }
-    $baselinePath = "$Output-baseline"
-    $serializer::SerializeDatabaseToFolder($before, $baselinePath)
-    $serializer::SerializeDatabaseToFolder($edited, $Output)
-    $files = @(Compare-DefinitionFiles (Get-DefinitionFiles $baselinePath) (Get-DefinitionFiles $Output))
-    Write-Result @{ edits = $edits; files = $files }
+    $serializer::SerializeDatabaseToFolder($wanted, $Output)
+    Write-Result @{ fields = @(Get-FieldInventory $before) }
 } catch [ArgumentException] {
     Write-Result @{ error = $_.Exception.Message }
     exit 1

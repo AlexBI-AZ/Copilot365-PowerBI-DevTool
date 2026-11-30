@@ -61,6 +61,8 @@ class Result:
     working: Path | None
     checkpoint_required: bool
     reply_fingerprints: tuple[str, ...]
+    review_token: str | None
+    instructions: str | None
 
 
 class ReplyChanged(Exception):
@@ -71,12 +73,14 @@ def execute(job, events):
     working = None
     checkpoint = False
     fingerprints = ()
+    review_token = instructions = None
     ok = False
     try:
         executable = Path(sys.executable)
         if executable.name.lower() == "pythonw.exe":
             executable = executable.with_name("python.exe")
-        arguments = [str(executable), "-u", str(ENGINE), job.action, str(job.project)]
+        action = "instructions" if job.action in ("select", "copy") else job.action
+        arguments = [str(executable), "-u", str(ENGINE), action, str(job.project)]
         with TemporaryDirectory(prefix="pbip-devtool-") as scratch:
             if job.action == "export":
                 job.exports.parent.mkdir(parents=True, exist_ok=True)
@@ -106,8 +110,12 @@ def execute(job, events):
                     line = line.rstrip("\r\n")
                     if line.startswith(EVENT_MARKER):
                         event = json.loads(line.removeprefix(EVENT_MARKER))
-                        working = Path(event["working_entry"])
-                        checkpoint = event["checkpoint_required"]
+                        if "working_entry" in event:
+                            working = Path(event["working_entry"])
+                            checkpoint = event["checkpoint_required"]
+                            review_token = event["review_token"]
+                        if "instructions" in event:
+                            instructions = event["instructions"]
                     else:
                         events.put(("line", line))
                 ok = process.wait() == 0
@@ -119,7 +127,7 @@ def execute(job, events):
     except (UnicodeError, ValueError, KeyError, TypeError):
         events.put(("line", "The local helper returned unreadable results. Reopen the app and preview again."))
     finally:
-        events.put(("done", (job, Result(ok, working, checkpoint, fingerprints))))
+        events.put(("done", (job, Result(ok, working, checkpoint, fingerprints, review_token, instructions))))
 
 
 def open_path(path):
@@ -147,6 +155,7 @@ class DevTool:
         self.events = Queue()
         self.project = None
         self.exports = None
+        self.export_valid = False
         self.replies = ()
         self.review = None
         self.working = None
@@ -162,6 +171,8 @@ class DevTool:
         self.build()
         self.refresh_controls()
         self.root.after(75, self.drain_events)
+        if self.exports:
+            self.start(Job("select", self.project, self.exports), "Checking the saved export selection...")
 
     def load_settings(self):
         try:
@@ -267,6 +278,8 @@ class DevTool:
         self.load_button.pack(side="left", padx=(0, 6))
         self.folder_button = self.button(out_actions, "Open folder", self.open_export)
         self.folder_button.pack(side="left")
+        self.instructions_button = self.button(outgoing, "Copy instructions for Copilot", self.copy_instructions)
+        self.instructions_button.grid(row=3, column=0, sticky="w", padx=13, pady=(0, 11))
 
         in_actions = tk.Frame(incoming, background=PAPER)
         in_actions.grid(row=2, column=0, sticky="w", padx=13, pady=(0, 11))
@@ -390,15 +403,16 @@ class DevTool:
 
     def refresh_controls(self):
         project = self.project is not None
-        usable_export = export_pair(self.exports)
+        usable_export = self.export_valid and export_pair(self.exports)
         if project:
             self.project_text.set(str(self.project))
         self.export_text.set(str(self.exports) if usable_export else "Creates two files to attach to Copilot.")
         self.reply_text.set("\n".join(reply.name for reply in self.replies)
-                            if self.replies else "Select one or two .txt files returned by Copilot.")
+                            if self.replies else "Select the .txt reply saved from Copilot.")
         for button, enabled in (
             (self.project_button, True), (self.export_button, project), (self.load_button, project),
             (self.folder_button, usable_export), (self.reply_button, project),
+            (self.instructions_button, usable_export),
             (self.preview_button, usable_export and bool(self.replies)),
             (self.apply_button, self.review is not None),
             (self.open_button, self.working is not None),
@@ -415,6 +429,7 @@ class DevTool:
         if project != self.project:
             self.project = project
             self.exports = self.review = self.working = None
+            self.export_valid = False
             self.replies = ()
             self.clear_log()
             self.save_settings()
@@ -432,21 +447,16 @@ class DevTool:
                                  "Select the folder containing 01-report-visuals.txt and 02-model-and-project.txt.",
                                  parent=self.root)
             return
-        self.exports = candidate
-        self.review = None
-        self.save_settings()
-        self.status_text.set("Original export folder selected.")
-        self.refresh_controls()
+        self.start(Job("select", self.project, candidate), "Checking the two original exports...")
+
+    def copy_instructions(self):
+        self.start(Job("copy", self.project, self.exports), "Preparing instructions for the selected export...")
 
     def choose_replies(self):
         initial = self.replies[0].parent if self.replies else self.exports
         choices = filedialog.askopenfilenames(parent=self.root, title="Choose replies from Copilot",
                                               initialdir=initial, filetypes=[("Text files", "*.txt")])
         if not choices:
-            return
-        if len(choices) > 2:
-            messagebox.showerror("Choose up to two files", "Select one reply for each section returned by Copilot.",
-                                 parent=self.root)
             return
         self.replies = tuple(map(Path, choices))
         self.review = None
@@ -502,6 +512,7 @@ class DevTool:
             ):
                 return
             flags.append("--checkpoint-reviewed")
+        flags.extend(("--review-token", review.review_token))
         self.review = None
         self.start(Job("apply", self.project, self.exports, self.replies, tuple(flags), review.reply_fingerprints),
                    "Validating and preparing the working copy...")
@@ -510,7 +521,8 @@ class DevTool:
         if self.running:
             return
         self.running = True
-        self.clear_log()
+        if job.action != "copy":
+            self.clear_log()
         self.status_text.set(status)
         self.progress.grid()
         self.progress.start(16)
@@ -523,7 +535,7 @@ class DevTool:
                 kind, data = self.events.get_nowait()
                 if kind == "line":
                     self.write_log(data, error=data.startswith("Stopped."),
-                                   change=data.startswith(("Set the position", "Change the expression")))
+                                   change=data.startswith(("ADD ", "REPLACE ", "RENAME ", "DELETE ")))
                 else:
                     self.finish(*data)
         except Empty:
@@ -536,16 +548,36 @@ class DevTool:
         self.progress.grid_remove()
         if not result.ok:
             self.status_text.set({"export": "Export stopped.", "preview": "Preview stopped.",
-                                  "apply": "Apply stopped. Run a new preview to retry."}[job.action])
+                                  "apply": "Apply stopped. Run a new preview to retry.",
+                                  "select": "Select a matching export pair or export the saved project again.",
+                                  "copy": "Could not copy instructions. Check the selected export."}[job.action])
+            if job.action in ("select", "copy") and self.exports == job.exports:
+                self.export_valid = False
+                self.review = None
         elif job.action == "export":
             self.exports = job.exports
+            self.export_valid = bool(result.instructions)
             self.replies = ()
             self.save_settings()
             opened = self.try_open(self.exports, "export folder")
-            self.status_text.set("Two files exported. Attach both to Copilot." if opened
+            self.status_text.set("Two files exported. Attach both and copy the instructions for Copilot." if opened
                                  else "Two files exported. Use Open folder to find them.")
+        elif job.action == "select":
+            self.exports = job.exports
+            self.export_valid = bool(result.instructions)
+            self.review = None
+            self.replies = ()
+            self.save_settings()
+            self.status_text.set("Original export folder selected.")
+        elif job.action == "copy":
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(result.instructions)
+                self.status_text.set("Instructions copied. Paste them into Microsoft Copilot.")
+            except tk.TclError:
+                self.status_text.set("Windows could not write to the clipboard. Try copying again.")
         elif job.action == "preview":
-            if result.working is not None:
+            if result.working is not None and result.review_token:
                 self.review = result
                 self.log.see("1.0")
                 self.status_text.set("Preview ready. Review the proposed edits before applying.")

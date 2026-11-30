@@ -4,9 +4,9 @@ Copilot365 PowerBI DevTool is a Windows utility that lets report authors use Mic
 
 ## How it works
 
-- Power BI Report (PBIR) edits are made through the pbir command-line tool. Microsoft's report authoring tool checks diagnostics before and after.
-- Measure expressions in Tabular Model Definition Language (TMDL) are applied through Microsoft's Tabular Object Model. A private local Analysis Services engine checks expression dependencies.
-- The app compares the result with the requested edits and verifies the bytes of other included files before opening the working project.
+- A reply can add, replace, rename, or delete supported Power BI Report (PBIR) and Tabular Model Definition Language (TMDL) files. DevTool assembles the operations in a temporary copy and checks project references before applying them.
+- The pbir command-line tool and Microsoft's report authoring tool validate the report. Microsoft's Tabular Object Model loads and serializes the full local model. A private local Analysis Services engine validates model metadata without refreshing data.
+- DevTool applies the reviewed reply as a unit and verifies other project files byte for byte before opening the working project.
 
 ## Files and privacy
 

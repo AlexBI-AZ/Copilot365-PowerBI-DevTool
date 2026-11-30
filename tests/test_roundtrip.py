@@ -1,0 +1,412 @@
+import base64
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+
+APP = Path(__file__).resolve().parents[1]
+ENGINE = APP / "engine"
+sys.path.insert(0, str(ENGINE))
+
+from edit_reply import read_exports, restore_content
+from project_text import ProjectFile, RoundtripError, json_text, protect
+from report_references import layout_issues
+from roundtrip import command
+
+
+MODEL = "Fixture.SemanticModel/definition/"
+REPORT = "Fixture.Report/definition/"
+RESOURCE = "Fixture.Report/StaticResources/RegisteredResources/reference.png"
+NUMBERS = ('table Numbers\n\n\tcolumn Value\n\t\tdataType: int64\n\t\tsourceColumn: [Value]\n\n'
+           '\tpartition Numbers = calculated\n\t\tmode: import\n\t\tsource = GENERATESERIES(1, 10, 1)\n')
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lWkAAAAASUVORK5CYII=")
+
+
+def invoke(arguments, project):
+    env = {**os.environ, "PYTHONUTF8": "1", "NO_COLOR": "1"}
+    env.pop("PBIP_DEVTOOL_EVENTS", None)
+    return subprocess.run([str(arg) for arg in arguments], cwd=project, env=env, capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=240)
+
+
+def output(result):
+    return result.stdout + result.stderr
+
+
+def ok(result):
+    if result.returncode:
+        raise AssertionError(output(result))
+    return result.stdout
+
+
+def tool(project, action, *args):
+    return invoke([sys.executable, ENGINE / "roundtrip.py", action, project / "Fixture.pbip", *args], project)
+
+
+def snapshot(project):
+    return {path.relative_to(project): path.read_bytes() for path in project.rglob("*") if path.is_file()}
+
+
+def reply(target, identifier, operations, section=None):
+    header = {"version": 2, "id": identifier, "mode": "changes"}
+    if section:
+        header.update(version=1, section=section)
+    lines = ["@@PBIP " + json_text(header)]
+    for operation, path, body in operations:
+        lines.append(f"@@PBIP {operation} {json_text(path)}")
+        if body is not None:
+            lines.extend((body, "@@PBIP END"))
+    lines.extend(("@@PBIP FINISH", ""))
+    target.write_text("\n".join(lines), encoding="utf-8")
+    return target
+
+
+class SafetyTests(unittest.TestCase):
+    def test_protected_value_must_stay_in_the_same_json_property(self):
+        path = REPORT + "pages/id/visuals/id/visual.json"
+        contents = {"$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json",
+                    "text": "password=fixture-only", "label": "Label"}
+        body, values = protect(json_text(contents), path)
+        item = ProjectFile(json_text(contents).encode("utf-8"), body, values)
+        updated = json.loads(body)
+        updated["label"] = "New label"
+        self.assertEqual(json.loads(restore_content(item, json_text(updated), path, "report"))["text"], contents["text"])
+        updated["label"], updated["text"] = updated["text"], updated["label"]
+        with self.assertRaisesRegex(RoundtripError, "different owner or property"):
+            restore_content(item, json_text(updated), path, "report")
+
+    def test_renamed_visual_reports_bookmark_and_interaction_references(self):
+        page = "definition/pages/a/page.json"
+        bookmark = "definition/bookmarks/example.bookmark.json"
+        documents = {
+            page: {"name": "a", "visualInteractions": [{"source": "before", "target": "current"}]},
+            "definition/pages/pages.json": {"pageOrder": ["a"], "activePageName": "a"},
+            "definition/pages/a/visuals/current/visual.json": {"name": "current"},
+            bookmark: {"name": "example", "explorationState": {"activeSection": "a", "sections": {
+                "a": {"visualContainers": {"before": {}}},
+            }}},
+        }
+        problems = layout_issues(documents, {}, "Fixture.Report/")
+        self.assertIn((page, "Missing visual in page interaction 'before'."), problems)
+        self.assertIn((bookmark, "Missing visual in bookmark 'before'."), problems)
+
+
+@unittest.skipUnless(os.name == "nt", "The integration fixture requires Windows and Power BI Desktop.")
+class RoundTripTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory(prefix="devtool-tests-")
+        cls.addClassCleanup(folder.cleanup)
+        cls.root = Path(folder.name)
+        cls.base = cls.root / "base"
+        cls.base.mkdir()
+        ok(invoke([*command("pbir"), "new", "report", "Fixture.Report", "--thick", "--no-title"], cls.base))
+        page_order = json.loads((cls.base / REPORT / "pages/pages.json").read_text(encoding="utf-8"))
+        cls.page_id = page_order["activePageName"]
+        cls.page = f"{REPORT}pages/{cls.page_id}/"
+        cls.cli_page = f"Fixture.Report/{cls.page_id}.Page"
+        ok(invoke([*command("pbir"), "set", cls.cli_page + ".display_name", "--value", "Summary"], cls.base))
+        ok(invoke([*command("pwsh"), "-NoProfile", "-File", APP / "tests/create_fixture_model.ps1",
+                   "-Folder", cls.base / "Fixture.SemanticModel"], cls.base))
+        ok(invoke([*command("pbir"), "report", "rebind", "Fixture.Report", "--local", "../Fixture.SemanticModel"], cls.base))
+        ok(invoke([*command("pbir"), "model", "Fixture.Report", "-d"], cls.base))
+        (cls.base / RESOURCE).write_bytes(PNG)
+        cls.donor = cls.root / "donor"
+        shutil.copytree(cls.base, cls.donor)
+        ok(invoke([*command("pbir"), "add", "title", cls.cli_page, "HELLO WORLD", "--width", "400"], cls.donor))
+        ok(invoke([*command("pbir"), "add", "visual", "tableEx", cls.cli_page, "--x", "450", "--y", "20",
+                   "--width", "400", "--height", "300", "--data", "Values:Seed.Value"], cls.donor))
+        for path in (cls.donor / cls.page).rglob("visual.json"):
+            visual = json.loads(path.read_text(encoding="utf-8"))
+            operation = ("ADD", cls.page + f"visuals/{visual['name']}/visual.json", json.dumps(visual, indent=2))
+            if visual["visual"]["visualType"] == "textbox":
+                cls.title_operation = operation
+            else:
+                cls.table_operation = operation
+
+    def setUp(self):
+        self.case = self.root / self._testMethodName
+        self.case.mkdir()
+        self.project = self.case / "source"
+        shutil.copytree(self.base, self.project)
+        self.working = self.case / "source-working"
+        self.exports = self.case / "exports"
+        self.new_export(self.exports)
+        self.id = read_exports(self.exports).identifier
+
+    def new_export(self, dest):
+        ok(tool(self.project, "export", "--out", dest))
+        self.assertEqual({path.name for path in dest.iterdir()}, {"01-report-visuals.txt", "02-model-and-project.txt"})
+
+    def response(self, *operations, name="reply.txt", section=None):
+        return reply(self.case / name, self.id, operations, section)
+
+    def preview(self, *files):
+        return self.import_reply("preview", files)
+
+    def apply(self, files, token, *flags):
+        return self.import_reply("apply", files, "--review-token", token, *flags)
+
+    def import_reply(self, action, files, *flags):
+        replies = [argument for file in files for argument in ("--response", file)]
+        return tool(self.project, action, "--exports", self.exports, "--disposable", *replies, *flags)
+
+    def token(self, preview):
+        return ok(preview).split("Review token ")[1].splitlines()[0]
+
+    def numbers_operations(self):
+        model = (self.project / MODEL / "model.tmdl").read_text(encoding="utf-8-sig")
+        return ("ADD", MODEL + "tables/Numbers.tmdl", NUMBERS), ("REPLACE", MODEL + "model.tmdl", model + "ref table Numbers\n")
+
+    def test_report_add_preserves_binary_and_original(self):
+        before = snapshot(self.project)
+        answer = self.response(self.title_operation)
+        log = ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.assertIn("1 file operation(s)", log)
+        self.assertIn("HELLO WORLD", (self.working / self.title_operation[1]).read_text(encoding="utf-8"))
+        self.assertEqual((self.working / RESOURCE).read_bytes(), PNG)
+        self.assertEqual(snapshot(self.project), before)
+
+    def test_model_add_and_report_binding_in_same_reply(self):
+        op, path, body = self.table_operation
+        answer = self.response(*self.numbers_operations(), (op, path, body.replace("Seed", "Numbers")))
+        log = ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.assertIn("3 file operation(s)", log)
+        self.assertIn("GENERATESERIES(1, 10, 1)", (self.working / MODEL / "tables/Numbers.tmdl").read_text(encoding="utf-8"))
+
+    def test_model_only_add_then_delete(self):
+        answer = self.response(*self.numbers_operations())
+        ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.project = self.case / "with-numbers"
+        shutil.copytree(self.working, self.project)
+        self.working = self.project.with_name(self.project.name + "-working")
+        self.exports = self.case / "numbers-exports"
+        self.new_export(self.exports)
+        self.id = read_exports(self.exports).identifier
+        model_path = MODEL + "model.tmdl"
+        path = MODEL + "tables/Numbers.tmdl"
+        model = (self.project / model_path).read_text(encoding="utf-8-sig")
+        answer = self.response(("DELETE", path, None), ("REPLACE", model_path, model.replace("ref table Numbers\n", "")))
+        ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.assertFalse((self.working / path).exists())
+        self.assertTrue((self.project / path).is_file())
+
+    def test_model_dependency_error_rejects_batch(self):
+        new_table, model = self.numbers_operations()
+        op, path, body = new_table
+        invalid = body.replace("GENERATESERIES(1, 10, 1)", 'SELECTCOLUMNS(Seed, "Value", Seed[Missing])')
+        answer = self.response(self.title_operation, (op, path, invalid), model)
+        result = self.preview(answer)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, output(result))
+        self.assertIn("engine rejected", output(result))
+        self.assertFalse(self.working.exists())
+
+    def test_extension_measure_uses_staged_model_for_validation(self):
+        path = REPORT + "reportExtensions.json"
+        data = {"$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/reportExtension/1.0.0/schema.json",
+                "name": "extension", "entities": [{"name": "Seed", "measures": [{
+                    "name": "Sum of values", "dataType": "Integer", "expression": "SUM(Seed[Missing])",
+                }]}]}
+        result = self.preview(self.response(("ADD", path, json_text(data))))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, output(result))
+        self.assertIn("engine rejected", output(result))
+        data["entities"][0]["measures"][0]["expression"] = "SUM(Seed[Value])"
+        answer = self.response(("ADD", path, json_text(data)))
+        ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.assertIn("SUM(Seed[Value])", (self.working / path).read_text(encoding="utf-8"))
+
+    def test_missing_field_rejects_batch_without_promotion(self):
+        before = snapshot(self.project)
+        self.working.mkdir()
+        sentinel = self.working / "existing.txt"
+        sentinel.write_bytes(b"existing working copy")
+        op, path, body = self.table_operation
+        missing = body.replace('"Property": "Value"', '"Property": "Missing"')
+        self.assertNotEqual(missing, body)
+        answer = self.response(self.title_operation, (op, path, missing))
+        result = self.preview(answer)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, output(result))
+        self.assertIn("Missing model column", output(result))
+        self.assertEqual(snapshot(self.working), {Path("existing.txt"): b"existing working copy"})
+        self.assertEqual(snapshot(self.project), before)
+
+    def test_cannot_delete_required_report_definition(self):
+        path = REPORT + "report.json"
+        result = self.preview(self.response(("DELETE", path, None)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Missing required report definition {path}.", output(result))
+        self.assertFalse(self.working.exists())
+
+    def test_stale_source_and_reply_after_preview(self):
+        answer = self.response(self.title_operation)
+        token = self.token(self.preview(answer))
+        answer.write_bytes(answer.read_bytes().replace(b"HELLO WORLD", b"CHANGED"))
+        result = self.apply((answer,), token)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed after preview", output(result))
+        (self.project / RESOURCE).write_bytes(PNG + b"changed")
+        result = self.preview(answer)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed since export", output(result))
+        self.assertIn(RESOURCE, output(result))
+        self.assertFalse(self.working.exists())
+
+    def test_invalid_operations_and_export(self):
+        op, path, body = self.title_operation
+        existing = self.page + "page.json"
+        existing_text = (self.project / existing).read_text(encoding="utf-8")
+        examples = (
+            ((op, path, body), (op, path.upper(), body), "Duplicate path"),
+            ((op, "../outside.json", body), "outside the project"),
+            ((op, existing, existing_text), "already exists"),
+            (("REPLACE", path, body), "exact existing"),
+            (("DELETE", RESOURCE, None), "Unsupported definition path"),
+            (("ADD", path, body.replace("HELLO WORLD", "__PBIP_PROTECTED_0001__")), "reserved protected-token"),
+        )
+        for *operations, expected in examples:
+            with self.subTest(expected=expected):
+                result = self.preview(self.response(*operations))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, output(result))
+        result = self.preview(self.response(self.title_operation, name="first.txt"), self.response(self.title_operation))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Duplicate path", output(result))
+        mismatched = reply(self.case / "bad-id.txt", "0" * 64, (self.title_operation,))
+        result = self.preview(mismatched)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Mixed export ID", output(result))
+        (self.project / RESOURCE).write_bytes(PNG + b"second export")
+        second_export = self.case / "second-exports"
+        self.new_export(second_export)
+        filename = "02-model-and-project.txt"
+        shutil.copyfile(second_export / filename, self.exports / filename)
+        result = self.preview(self.response(self.title_operation))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("original export files have mixed IDs", output(result))
+
+    def test_rename_and_delete_with_dependencies(self):
+        _, _, visual = self.title_operation
+        parent = self.case / "seeded"
+        shutil.copytree(self.donor, parent)
+        old_visual = next(path.relative_to(parent).as_posix() for path in (parent / self.page).rglob("visual.json")
+                          if json.loads(path.read_text(encoding="utf-8"))["visual"]["visualType"] == "textbox")
+        shutil.copytree(parent, self.project, dirs_exist_ok=True)
+        renamed = self.page + "visuals/1234567890abcdef/visual.json"
+        renamed_body = json.loads(visual)
+        renamed_body["name"] = "1234567890abcdef"
+        self.exports = self.case / "seeded-exports"
+        self.new_export(self.exports)
+        self.id = read_exports(self.exports).identifier
+        path = MODEL + "tables/Seed.tmdl"
+        seed = (self.project / path).read_text(encoding="utf-8-sig")
+        replacement = (self.project / MODEL / "model.tmdl").read_text(encoding="utf-8-sig").replace("ref table Seed", "ref table Starter")
+        rename_model = ("RENAME", [path, MODEL + "tables/Starter.tmdl"], seed.replace("Seed", "Starter"))
+        replace_model = ("REPLACE", MODEL + "model.tmdl", replacement)
+        result = self.preview(self.response(rename_model, replace_model))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing model column", output(result))
+        old_table = next(item for item in (parent / self.page).rglob("visual.json") if item.relative_to(parent).as_posix() != old_visual)
+        answer = self.response(("RENAME", [old_visual, renamed], json.dumps(renamed_body, indent=2)),
+                               ("DELETE", old_table.relative_to(parent).as_posix(), None), rename_model, replace_model)
+        ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.assertFalse((self.working / old_visual).exists())
+        self.assertTrue((self.working / renamed).is_file())
+        self.assertFalse((self.working / path).exists())
+        self.assertTrue((self.working / MODEL / "tables/Starter.tmdl").is_file())
+
+    def test_legacy_section_reply(self):
+        path = self.page + "page.json"
+        page = json.loads((self.project / path).read_text(encoding="utf-8"))
+        page["displayName"] = "Updated summary"
+        answer = self.response(("REPLACE", path, json_text(page)), section="report")
+        ok(self.apply((answer,), self.token(self.preview(answer))))
+        self.assertIn("Updated summary", (self.working / path).read_text(encoding="utf-8"))
+
+    def test_windows_clipboard_and_reviewed_apply(self):
+        name = "devtool_window_test"
+        source = SourceFileLoader(name, str(APP / "Copilot365 PowerBI DevTool.pyw"))
+        spec = spec_from_loader(name, source)
+        app = module_from_spec(spec)
+        sys.modules[name] = app
+        source.exec_module(app)
+        root = app.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        previous = None
+        try:
+            previous = root.clipboard_get()
+        except app.tk.TclError:
+            pass
+        opened = []
+        window = app.DevTool(root, self.case / "settings", opener=opened.append)
+
+        def wait():
+            deadline = time.monotonic() + 72
+            while window.running and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.03)
+            self.assertFalse(window.running, window.status_text.get())
+
+        def check_copy(identifier):
+            self.assertFalse(window.instructions_button.instate(["disabled"]))
+            window.instructions_button.invoke()
+            wait()
+            copied = root.clipboard_get()
+            header = next(line for line in copied.splitlines() if line.startswith("@@PBIP {"))
+            self.assertEqual(json.loads(header.removeprefix("@@PBIP ")), {"version": 2, "mode": "changes", "id": identifier})
+            for value in ("01-report-visuals.txt", "02-model-and-project.txt", "@@PBIP ADD", "@@PBIP REPLACE",
+                          "@@PBIP RENAME", "@@PBIP DELETE", "@@PBIP FINISH"):
+                self.assertIn(value, copied)
+
+        try:
+            self.assertTrue(window.instructions_button.instate(["disabled"]))
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(self.project / "Fixture.pbip")):
+                window.choose_project()
+            window.export_button.invoke()
+            wait()
+            first = window.exports
+            check_copy(self.id)
+            (self.project / RESOURCE).write_bytes(PNG + b"different export")
+            window.export_button.invoke()
+            wait()
+            other_id = read_exports(window.exports).identifier
+            self.assertNotEqual(self.id, other_id)
+            check_copy(other_id)
+            (self.project / RESOURCE).write_bytes(PNG)
+            with patch.object(app.filedialog, "askdirectory", return_value=str(first)):
+                window.load_button.invoke()
+                wait()
+            check_copy(self.id)
+
+            answer = self.response(self.title_operation)
+            with patch.object(app.filedialog, "askopenfilenames", return_value=(str(answer),)):
+                window.reply_button.invoke()
+            window.preview_button.invoke()
+            wait()
+            self.assertIsNotNone(window.review, window.log.get("1.0", "end"))
+            with patch.object(app.messagebox, "askyesno", return_value=True):
+                window.apply_button.invoke()
+            wait()
+            self.assertEqual(window.working, self.working / "Fixture.pbip", window.log.get("1.0", "end"))
+            self.assertEqual(opened[-1], window.working)
+        finally:
+            root.clipboard_clear()
+            if previous is not None:
+                root.clipboard_append(previous)
+            root.update()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -13,12 +14,10 @@ TAG = "@@PBIP "
 SECTIONS = {"report": "01-report-visuals.txt", "model": "02-model-and-project.txt"}
 INSTRUCTIONS = (
     "Power BI project editing instructions",
-    "Return this full file with its index and all blocks, or return only the header and changed blocks.",
-    'For a changes-only response, use "mode":"changes", omit INDEX and BLOCKS, and end with @@PBIP FINISH.',
-    "Keep the export ID, section, protected tokens and exact indexed paths. Use complete replacement blocks.",
-    "Leave omitted paths unchanged. Ask for DELETE or RENAME explicitly using a directive with JSON path(s).",
+    "In DevTool, use Copy instructions for Copilot to get the changes-only reply format.",
+    "Keep the export ID, protected tokens and exact project-relative paths.",
+    "Leave omitted paths and resources unchanged.",
     r'Escape a content line starting with "@@PBIP " (including the space), optionally preceded by backslashes, by adding one backslash.',
-    "The initial import supports visual position/size and existing TMDL measure expressions.",
     "",
 )
 TEXT_SUFFIXES = frozenset({
@@ -59,6 +58,7 @@ TMDL_SOURCE = re.compile(
     r"^\s*(?:source|expression\s+.+?|credential\w*|connection(?:String|Details))\s*[:=]", re.I,
 )
 SAFE_ID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+RESERVED_WINDOWS_PATH = getattr(ntpath, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
 
 
 class RoundtripError(Exception):
@@ -96,7 +96,7 @@ def path_key(value):
     parts = value.split("/")
     if any(
         not part or part in {".", ".."} or part.endswith((" ", "."))
-        or re.search(r'[:<>"|?*\x00-\x1f]', part) or PureWindowsPath(part).is_reserved()
+        or re.search(r'[:<>"|?*\x00-\x1f]', part) or RESERVED_WINDOWS_PATH(part)
         for part in parts
     ):
         raise RoundtripError("A path is outside the project or uses an unsafe path component.")
@@ -434,9 +434,11 @@ class Response:
     operations: list
 
 
-def parse_response(path):
+def parse_response(path, *, patch_version=None, raw=None):
     try:
-        lines = path.read_text(encoding="utf-8-sig").split("\n")
+        if raw is None:
+            raw = read_project_file(path)
+        lines = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     except UnicodeError:
         raise RoundtripError(f"{path.name} must be UTF-8.") from None
     if lines and lines[-1] == "":
@@ -447,10 +449,16 @@ def parse_response(path):
     if first >= len(lines) or not lines[first].startswith(TAG + "{"):
         raise RoundtripError(f"Missing round-trip header in {path.name}.")
     header = load_json(lines[first][len(TAG):], path.name)
-    if (not isinstance(header, dict) or set(header) != {"version", "id", "section", "mode"}
-            or type(header["version"]) is not int or header["version"] != VERSION
-            or not isinstance(header["id"], str) or not re.fullmatch(r"[a-f0-9]{64}", header["id"])
-            or header["section"] not in tuple(SECTIONS) or header["mode"] not in ("full", "changes")):
+    if (not isinstance(header, dict) or type(header.get("version")) is not int
+            or not isinstance(header.get("id"), str) or not re.fullmatch(r"[a-f0-9]{64}", header["id"])):
+        raise RoundtripError(f"Invalid round-trip header in {path.name}.")
+    patch = patch_version is not None and header["version"] == patch_version
+    if patch:
+        valid = set(header) == {"version", "id", "mode"} and header["mode"] == "changes" and first == 0
+    else:
+        valid = (set(header) == {"version", "id", "section", "mode"} and header["version"] == VERSION
+                 and header["section"] in tuple(SECTIONS) and header["mode"] in ("full", "changes"))
+    if not valid:
         raise RoundtripError(f"Invalid round-trip header in {path.name}.")
     cursor = first + 1
     index = None
@@ -472,19 +480,24 @@ def parse_response(path):
         if not directive.startswith(TAG):
             raise RoundtripError(f"Expected a block directive in {path.name} at line {cursor}.")
         op, _, argument = directive[len(TAG):].partition(" ")
-        if op not in {"REPLACE", "DELETE", "RENAME"}:
+        if op not in ({"ADD", "REPLACE", "DELETE", "RENAME"} if patch else {"REPLACE", "DELETE", "RENAME"}):
             raise RoundtripError(f"Invalid block directive in {path.name} at line {cursor}.")
         decoded = load_json(argument, path.name)
         names = decoded if op == "RENAME" else [decoded]
         if not isinstance(names, list) or len(names) != (2 if op == "RENAME" else 1):
             raise RoundtripError(f"Invalid {op} paths in {path.name}.")
         for name in names:
-            key = path_key(name)
+            try:
+                key = path_key(name)
+            except RoundtripError as error:
+                raise RoundtripError(f"{path.name} line {cursor}: {error} Path {name!r}.") from None
             if key in seen:
                 raise RoundtripError(f"Duplicate path {name} in {path.name}.")
             seen.add(key)
-        if op != "REPLACE":
+        if patch or op != "REPLACE":
             operations.append((op, *names))
+        rename_body = patch and op == "RENAME" and cursor < len(lines) and not lines[cursor].startswith(TAG)
+        if op not in {"ADD", "REPLACE"} and not rename_body:
             continue
         body = []
         while cursor < len(lines) and lines[cursor] != TAG + "END":
@@ -494,7 +507,7 @@ def parse_response(path):
             body.append(line[1:] if line.startswith("\\") and ESCAPED_CONTROL.match(line) else line)
             cursor += 1
         if cursor >= len(lines) or not body:
-            raise RoundtripError(f"Missing or truncated replacement block for {names[0]}.")
-        blocks[names[0]] = "\n".join(body)
+            raise RoundtripError(f"Missing or truncated {op} block for {names[0]}.")
+        blocks[names[-1]] = "\n".join(body)
         cursor += 1
     raise RoundtripError(f"Missing FINISH marker in {path.name}.")
