@@ -22,4 +22,6 @@ Use only supported report definition JSON and local semantic model definition TM
 
 Use the exported report schema versions. Update page or bookmark indexes when their entries change. Update model.tmdl references when adding, renaming, or deleting referenced model files. Resolve report bindings against the model that will exist after applying the entire reply.
 
+When a visual's queryState role has fieldParameters, update each affected parameter's index and length if you add, remove, or reorder projections. Keep the sum of the parameter lengths at or below the number of projections in that role. Update related model or bookmark state if the request changes it.
+
 Return only the header, operations, and the final @@PBIP FINISH line. Leave out prose, Markdown fences, export indexes, and unchanged files.

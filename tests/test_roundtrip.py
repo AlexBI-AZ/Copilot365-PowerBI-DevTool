@@ -22,7 +22,7 @@ sys.path.insert(0, str(ENGINE))
 
 from edit_reply import read_exports, restore_content
 from project_text import ProjectFile, RoundtripError, json_text, parse_response, protect
-from report_references import layout_issues
+from report_references import field_parameter_overflows, layout_issues
 from roundtrip import REPORT_QUALITY_ADVISORIES, command, require_no_new, run, validator
 
 
@@ -74,6 +74,14 @@ def reply(target, identifier, operations, section=None):
 
 
 class SafetyTests(unittest.TestCase):
+    def test_field_parameter_lengths_are_combined_per_role(self):
+        values = {"projections": [{}, {}, {}], "fieldParameters": [{"length": 2}, {"length": 2}]}
+        rows = {"projections": [{}], "fieldParameters": [{}]}
+        visual = {"visual": {"query": {"queryState": {"Values": values, "Rows": rows}}}}
+        self.assertEqual(field_parameter_overflows(visual), {("Values", 4, 3)})
+        values["fieldParameters"].pop()
+        self.assertEqual(field_parameter_overflows(visual), set())
+
     @unittest.skipUnless(os.name == 'nt', 'The inherited-output timeout occurs on Windows.')
     def test_tool_timeout_returns_when_a_child_inherits_output(self):
         script = ('import subprocess, sys, time; '
@@ -228,7 +236,7 @@ class RoundTripTests(unittest.TestCase):
 
     def import_reply(self, action, files, *flags):
         replies = [argument for file in files for argument in ("--response", file)]
-        return tool(self.project, action, "--exports", self.exports, "--disposable", *replies, *flags)
+        return tool(self.project, action, "--exports", self.exports, *replies, *flags)
 
     def token(self, preview):
         return ok(preview).split("Review token ")[1].splitlines()[0]
@@ -326,6 +334,19 @@ class RoundTripTests(unittest.TestCase):
         result = self.preview(self.response((operation, path, json_text(visual))))
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('Review token', result.stdout)
+        self.assertFalse(self.working.exists())
+
+    def test_preview_blocks_field_parameter_overflow(self):
+        operation, path, body = self.table_operation
+        visual = json.loads(body)
+        binding = visual["visual"]["query"]["queryState"]["Values"]
+        binding["fieldParameters"] = [{"parameterExpr": binding["projections"][0]["field"],
+                                       "index": 0, "length": 2}]
+        result = self.preview(self.response((operation, path, json_text(visual))))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, result.stderr)
+        self.assertIn("Field parameters in role 'Values' declare 2 projections, but the role contains 1", result.stderr)
+        self.assertNotIn("Review token", result.stdout)
         self.assertFalse(self.working.exists())
 
     def test_stale_source_and_reply_after_preview(self):
@@ -446,7 +467,7 @@ class RoundTripTests(unittest.TestCase):
             header = next(line for line in copied.splitlines() if line.startswith("@@PBIP {"))
             self.assertEqual(json.loads(header.removeprefix("@@PBIP ")), {"version": 2, "mode": "changes", "id": identifier})
             for value in ("01-report-visuals.txt", "02-model-and-project.txt", "@@PBIP ADD", "@@PBIP REPLACE",
-                          "@@PBIP RENAME", "@@PBIP DELETE", "@@PBIP FINISH"):
+                          "@@PBIP RENAME", "@@PBIP DELETE", "@@PBIP FINISH", "fieldParameters"):
                 self.assertIn(value, copied)
 
         try:
@@ -475,11 +496,33 @@ class RoundTripTests(unittest.TestCase):
             window.preview_button.invoke()
             wait()
             self.assertIsNotNone(window.review, window.log.get("1.0", "end"))
-            with patch.object(app.messagebox, "askyesno", return_value=True):
+            with patch.object(app.messagebox, "askyesno", return_value=True) as ask:
                 window.apply_button.invoke()
+                ask.assert_not_called()
             wait()
             self.assertEqual(window.working, self.working / "Fixture.pbip", window.log.get("1.0", "end"))
             self.assertEqual(opened[-1], window.working)
+
+            marker = self.working / "previous-copy.txt"
+            marker.write_text("Keep this with the previous copy.", encoding="utf-8")
+            window.preview_button.invoke()
+            wait()
+            self.assertIsNotNone(window.review, window.log.get("1.0", "end"))
+            with patch.object(app.messagebox, "askyesno", return_value=False) as ask:
+                window.apply_button.invoke()
+                ask.assert_called_once()
+                self.assertEqual(ask.call_args.args[0], "Replace the existing working copy?")
+            self.assertFalse(window.running)
+            self.assertTrue(marker.is_file())
+            with patch.object(app.messagebox, "askyesno", return_value=True) as ask:
+                window.apply_button.invoke()
+                ask.assert_called_once()
+                self.assertEqual(ask.call_args.args[0], "Replace the existing working copy?")
+            wait()
+            backups = list(self.case.glob("source-working-backup-*"))
+            self.assertEqual(len(backups), 1, window.log.get("1.0", "end"))
+            self.assertTrue((backups[0] / marker.name).is_file())
+            self.assertFalse(marker.exists())
         finally:
             root.clipboard_clear()
             if previous is not None:

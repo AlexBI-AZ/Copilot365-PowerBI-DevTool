@@ -21,7 +21,7 @@ from project_text import (
     is_reparse, json_text, load_json,
 )
 from edit_reply import check_source, instructions, list_names, load_edits, read_exports
-from report_references import compare_references
+from report_references import check_visual_field_parameters, compare_references
 
 SCRIPTS = Path(__file__).resolve().parent
 REPORT_QUALITY_ADVISORIES = frozenset({
@@ -50,8 +50,7 @@ def command(name):
 def run(name, args, cwd, timeout=120):
     arguments = [*command(name), *map(str, args)]
     hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
-           "NO_COLOR": "1", "PYTHONUTF8": "1"}
+    env = {**os.environ, "NO_COLOR": "1", "PYTHONUTF8": "1"}
     # File-backed output lets a timeout return even if a child inherited the tool's handles.
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         with subprocess.Popen(arguments, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
@@ -127,54 +126,6 @@ def do_export(project, destination):
     print("Unrelated neighboring files were excluded. Review the text for project-specific confidential literals before sharing.")
     if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
         print("@@DEVTOOL " + json_text({"instructions": instructions(identifier)}))
-
-
-def git_info(project, disposable):
-    if disposable:
-        return "Disposable project explicitly selected. Git checkpoint checks waived.", True
-    try:
-        root = run("git", ["rev-parse", "--show-toplevel"], project.root, timeout=15)
-    except RoundtripError:
-        return "Git is unavailable. Remote recovery could not be verified.", False
-    if root.returncode:
-        return "The source is outside a Git checkout. No current commit or remote checkpoint.", False
-    commit = run("git", ["rev-parse", "--verify", "HEAD"], project.root, timeout=15).stdout.strip()
-    paths = [project.entry.name, project.info["report"]]
-    if project.model:
-        paths.append(project.info["model"])
-    status = run("git", ["--literal-pathspecs", "status", "--porcelain=v1", "--untracked-files=all", "--", *paths],
-                 project.root, timeout=20)
-    tracked = run("git", ["--literal-pathspecs", "ls-files", "-z", "--", *paths], project.root, timeout=20)
-    expected = set().union(*(items.keys() for items in project.files.values()))
-    clean = status.returncode == tracked.returncode == 0 and not status.stdout and expected <= set(tracked.stdout.split("\0"))
-    reachable = False
-    if re.fullmatch(r"[0-9a-f]{40,64}", commit):
-        remotes = run("git", ["remote"], project.root, timeout=15).stdout.splitlines()
-        branch_remote = run("git", ["config", "--get", "branch." + run(
-            "git", ["branch", "--show-current"], project.root, timeout=15,
-        ).stdout.strip() + ".remote"], project.root, timeout=15).stdout.strip()
-        remote = branch_remote if branch_remote in remotes else "origin" if "origin" in remotes else (
-            remotes[0] if len(remotes) == 1 else None
-        )
-        if remote:
-            try:
-                advertised = run("git", ["ls-remote", "--heads", "--", remote], project.root, timeout=15)
-            except RoundtripError:
-                advertised = None
-            if advertised and advertised.returncode == 0:
-                for line in advertised.stdout.splitlines():
-                    ref = line.split("\t", 1)[0]
-                    if re.fullmatch(r"[0-9a-f]{40,64}", ref) and (ref == commit or run(
-                        "git", ["merge-base", "--is-ancestor", commit, ref], project.root, timeout=15,
-                    ).returncode == 0):
-                        reachable = True
-                        break
-    return (
-        f"Git project status is {'clean and fully tracked' if clean else 'dirty, partly untracked, or unavailable'}. "
-        f"Current commit {commit or 'unavailable'}. "
-        f"Remote availability {'verified' if reachable else 'unverified'}.",
-        clean and reachable,
-    )
 
 
 def copy_project(project, destination):
@@ -488,17 +439,13 @@ def do_import(project, args):
             raise RoundtripError("The Copilot replies or original exports changed after preview. Preview them again before applying.")
         if previous_identity is not None and not args.replace_working:
             raise RoundtripError("A sibling working copy already exists. Ask the user whether to use it.")
-        progress("Checking the source Git checkpoint...")
-        status, recoverable = git_info(project, args.disposable)
-        print(status)
-        if not recoverable and not args.checkpoint_reviewed:
-            raise RoundtripError("Remote recovery is unverified. Ask whether to create and push a checkpoint before applying.")
     elif previous_identity is not None:
         print("A sibling working copy already exists and requires a decision before apply.")
     if not edits and args.action == "apply":
         raise RoundtripError("The replies contain no definition changes to apply.")
     if project.info["reportFormat"] != "PBIR":
         raise RoundtripError(f"The installed validators cannot validate this {project.info['reportFormat']} project for handoff.")
+    check_visual_field_parameters(project, edits)
     for edit in edits:
         preview_edit(edit)
     with tempfile.TemporaryDirectory(prefix="pbip-roundtrip-") as support_path:
@@ -506,15 +453,7 @@ def do_import(project, args):
         if args.action == "preview":
             work = support / "project"
             work.mkdir()
-            with ThreadPoolExecutor(max_workers=1) as checks:
-                checkpoint = checks.submit(git_info, project, args.disposable)
-                stage_changes(project, edits, work, support, comprehensive=False)
-                if not checkpoint.done():
-                    progress("Checking the source Git checkpoint...")
-                status, recoverable = checkpoint.result()
-            print(status)
-            if not recoverable:
-                print("Remote recovery is unverified. A checkpoint decision is required before apply.")
+            stage_changes(project, edits, work, support, comprehensive=False)
             print("Preview succeeded. The installed tools validated the complete change set in a temporary project.")
         else:
             with tempfile.TemporaryDirectory(prefix=".pbip-roundtrip-", dir=working.parent) as transaction:
@@ -527,8 +466,7 @@ def do_import(project, args):
                 promote(work, working, previous_identity)
             print(f"Validated working entry point {working / project.entry.name}")
     if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
-        print("@@DEVTOOL " + json_text({"working_entry": str(working / project.entry.name),
-                                         "checkpoint_required": not recoverable, "review_token": review}))
+        print("@@DEVTOOL " + json_text({"working_entry": str(working / project.entry.name), "review_token": review}))
     elif args.action == "preview":
         print(f"Review token {review}")
 
@@ -547,11 +485,8 @@ def main():
         cmd.add_argument("project", type=Path)
         cmd.add_argument("--exports", type=Path, required=True, help="Directory containing the two original files.")
         cmd.add_argument("--response", action="append", type=Path, default=[], help="A changes-only reply or a legacy section reply.")
-        cmd.add_argument("--disposable", action="store_true", help="The user explicitly identified this test project as disposable.")
         if action == "apply":
             cmd.add_argument("--review-token", required=True, help="The token from the successful preview of these replies.")
-            cmd.add_argument("--checkpoint-reviewed", action="store_true",
-                             help="The user explicitly resolved the checkpoint decision.")
             cmd.add_argument("--replace-working", action="store_true",
                              help="The user explicitly approved replacing the existing working copy with a retained backup.")
     args = parser.parse_args()

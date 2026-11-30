@@ -16,7 +16,7 @@ Save the project in Power BI Desktop and select its `.pbip` file in DevTool. Cho
 4. Install the pbir CLI (command-line tool) and Microsoft's Power BI Report Authoring CLI. The app uses both for local validation. Make `pbir`, `pwsh`, and `powerbi-report-author` available on your Windows PATH, the list of folders Windows searches for programs. [Install pbir](https://github.com/maxanatsko/pbir.tools/blob/main/getting-started.md) · [Install Microsoft's report authoring CLI](https://github.com/microsoft/skills-for-fabric/blob/main/skills/powerbi-report-cli/references/authoring-part-02.md)
 5. Double-click `Copilot365 PowerBI DevTool.pyw`. Use the Windows Start menu if you already have a shortcut.
 
-Git is used to check whether a remote repository can recover the saved project. For a nonstandard Power BI Desktop installation, set the `PBIP_ROUNDTRIP_DESKTOP_BIN` environment variable to the Desktop `bin` folder.
+For a nonstandard Power BI Desktop installation, set the `PBIP_ROUNDTRIP_DESKTOP_BIN` environment variable to the Desktop `bin` folder.
 
 ## Export the project
 
@@ -51,13 +51,13 @@ Save or move Copilot's `pbip_changes.txt` into the folder containing the two exp
 ## Preview and apply
 
 1. Choose **Use existing...** if you need to select the original export folder. Choose **Choose replies...** and select the reply you saved.
-2. Choose **Preview edits**. Review the proposed changes by file, any diagnostics, the working folder, and the Git checkpoint result. DevTool shows warnings about overlaps, visual and field counts, and visual filters for review. Schema and reference failures stop the batch.
+2. Choose **Preview edits**. Review the proposed changes by file, any diagnostics, and the working folder. DevTool shows warnings about overlaps, visual and field counts, and visual filters for review. Schema and reference failures stop the batch.
 3. Choose **Apply and open**. The app checks that the reply is the one you reviewed, repeats validation on a temporary copy, and runs the comprehensive `pbir` report check before opening the resulting `-working` project in Power BI Desktop.
 4. Check the affected page or model in Power BI Desktop.
 
 Power BI Desktop may ask you to calculate new tables before you can inspect their rows. DevTool validates the model definition during preview and apply. It does not refresh its data sources.
 
-If the `-working` folder already exists, the app asks before relocating it to a sibling backup. If the remote checkpoint is unverified, choose **No** at the checkpoint prompt to pause and create or check a checkpoint. Choose **Yes** to continue using the local files that matched the export.
+If the `-working` folder already exists, the app asks before relocating it to a sibling backup.
 
 ## Supported edits
 
@@ -73,6 +73,7 @@ If the `-working` folder already exists, the app asks before relocating it to a 
 - **Incomplete block or mixed export ID.** Return the reply to Copilot with the matching originals and ask for complete blocks.
 - **Unsupported edit.** Read the named file or property in Preview and activity, then revise the requested change.
 - **Missing reference.** Use the file path in Preview and activity to ask Copilot for the dependent edit, then preview the updated reply. A validation error stops the whole batch.
+- **Field parameter length exceeds projections.** Use the visual path and role named in Preview to ask Copilot to update the field parameter metadata to match the resulting list of fields.
 - **Report schema unavailable.** During Apply, DevTool asks `pbir` to fetch published schemas if a new fallback warning appears. If the warning still blocks the batch, check connectivity and confirm that the reply uses the schema version declared in the export.
 - **Missing tool.** Complete first-time setup and reopen the app so it sees the updated Windows PATH.
 - **Power BI Desktop could not open the copy.** Choose **Open working copy** to retry or open the validated project at the path shown in Preview and activity.

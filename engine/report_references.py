@@ -19,6 +19,51 @@ def shown(value):
     return "[protected value]" if SENSITIVE_TEXT.search(str(value)) else repr(value)
 
 
+def field_parameter_overflows(visual):
+    query_state = visual
+    for name in ("visual", "query", "queryState"):
+        query_state = query_state.get(name)
+        if not isinstance(query_state, dict):
+            return set()
+    overflows = set()
+    for role, binding in query_state.items():
+        if not isinstance(binding, dict):
+            continue
+        parameters = binding.get("fieldParameters", [])
+        projections = binding.get("projections", [])
+        if not isinstance(parameters, list) or not isinstance(projections, list):
+            continue
+        lengths = [item.get("length", 0) if isinstance(item, dict) else None for item in parameters]
+        if any(type(length) not in (int, float) for length in lengths):
+            continue
+        total = sum(lengths)
+        if total > len(projections):
+            overflows.add((role, total, len(projections)))
+    return overflows
+
+
+def check_visual_field_parameters(project, edits):
+    report = project.info["report"] + "/"
+    failures = []
+    for edit in edits:
+        path = edit.destination or edit.path
+        if edit.section != "report" or edit.text is None or not VISUAL.fullmatch(path.removeprefix(report)):
+            continue
+        proposed = field_parameter_overflows(load_json(edit.text, path))
+        if not proposed:
+            continue
+        original = project.files["report"].get(path)
+        if original is not None:
+            original_text = decode_text(original.raw, path)
+            proposed -= field_parameter_overflows(load_json(original_text, path))
+        for role, total, count in sorted(proposed):
+            failures.append(f"{path}: Field parameters in role {shown(role)} declare {total} projections, "
+                            f"but the role contains {count}.")
+    if failures:
+        raise RoundtripError("Visual field parameter validation failed. Update the parameter lengths to match the projections.\n"
+                             + "\n".join(failures))
+
+
 def objects(value):
     if isinstance(value, dict):
         yield value

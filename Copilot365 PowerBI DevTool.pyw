@@ -59,7 +59,6 @@ class Job:
 class Result:
     ok: bool
     working: Path | None
-    checkpoint_required: bool
     reply_fingerprints: tuple[str, ...]
     review_token: str | None
     instructions: str | None
@@ -71,7 +70,6 @@ class ReplyChanged(Exception):
 
 def execute(job, events):
     working = None
-    checkpoint = False
     fingerprints = ()
     review_token = instructions = None
     ok = False
@@ -112,7 +110,6 @@ def execute(job, events):
                         event = json.loads(line.removeprefix(EVENT_MARKER))
                         if "working_entry" in event:
                             working = Path(event["working_entry"])
-                            checkpoint = event["checkpoint_required"]
                             review_token = event["review_token"]
                         if "instructions" in event:
                             instructions = event["instructions"]
@@ -129,7 +126,7 @@ def execute(job, events):
     except (UnicodeError, ValueError, KeyError, TypeError):
         events.put(("line", "The local helper returned unreadable results. Reopen the app and preview again."))
     finally:
-        events.put(("done", (job, Result(ok, working, checkpoint, fingerprints, review_token, instructions))))
+        events.put(("done", (job, Result(ok, working, fingerprints, review_token, instructions))))
 
 
 def open_path(path):
@@ -505,15 +502,6 @@ class DevTool:
             ):
                 return
             flags.append("--replace-working")
-        if review.checkpoint_required:
-            if not messagebox.askyesno(
-                "Apply using the local snapshot?",
-                "A recoverable Git checkpoint could not be verified. Choose No to create or check a checkpoint and preview again. "
-                "Choose Yes to apply using the local files that matched the export.",
-                parent=self.root, default=messagebox.NO,
-            ):
-                return
-            flags.append("--checkpoint-reviewed")
         flags.extend(("--review-token", review.review_token))
         self.review = None
         self.start(Job("apply", self.project, self.exports, self.replies, tuple(flags), review.reply_fingerprints),
