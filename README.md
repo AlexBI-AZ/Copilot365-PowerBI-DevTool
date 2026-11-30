@@ -51,8 +51,8 @@ Save or move Copilot's `pbip_changes.txt` into the folder containing the two exp
 ## Preview and apply
 
 1. Choose **Use existing...** if you need to select the original export folder. Choose **Choose replies...** and select the reply you saved.
-2. Choose **Preview edits**. Review the proposed changes by file, any diagnostics, the working folder, and the Git checkpoint result. DevTool shows warnings about overlapping visuals, crowded pages, and visual filters for review. Schema and reference failures stop the batch.
-3. Choose **Apply and open**. The app checks that the reply is the one you reviewed, repeats validation on a temporary copy, and opens the resulting `-working` project in Power BI Desktop.
+2. Choose **Preview edits**. Review the proposed changes by file, any diagnostics, the working folder, and the Git checkpoint result. DevTool shows warnings about overlaps, visual and field counts, and visual filters for review. Schema and reference failures stop the batch.
+3. Choose **Apply and open**. The app checks that the reply is the one you reviewed, repeats validation on a temporary copy, and runs the comprehensive `pbir` report check before opening the resulting `-working` project in Power BI Desktop.
 4. Check the affected page or model in Power BI Desktop.
 
 Power BI Desktop may ask you to calculate new tables before you can inspect their rows. DevTool validates the model definition during preview and apply. It does not refresh its data sources.
@@ -73,7 +73,7 @@ If the `-working` folder already exists, the app asks before relocating it to a 
 - **Incomplete block or mixed export ID.** Return the reply to Copilot with the matching originals and ask for complete blocks.
 - **Unsupported edit.** Read the named file or property in Preview and activity, then revise the requested change.
 - **Missing reference.** Use the file path in Preview and activity to ask Copilot for the dependent edit, then preview the updated reply. A validation error stops the whole batch.
-- **Report schema unavailable.** DevTool asks `pbir` to fetch missing published schemas. If a schema warning still blocks the batch, check connectivity and confirm that the reply uses the schema version declared in the export.
+- **Report schema unavailable.** During Apply, DevTool asks `pbir` to fetch published schemas if a new fallback warning appears. If the warning still blocks the batch, check connectivity and confirm that the reply uses the schema version declared in the export.
 - **Missing tool.** Complete first-time setup and reopen the app so it sees the updated Windows PATH.
 - **Power BI Desktop could not open the copy.** Choose **Open working copy** to retry or open the validated project at the path shown in Preview and activity.
 

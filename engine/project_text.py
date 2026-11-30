@@ -274,7 +274,7 @@ class ProjectFile:
 
 
 class Project:
-    def __init__(self, entry):
+    def __init__(self, entry, *, include_text=True):
         entry = entry.absolute()
         if entry.suffix.lower() != ".pbip":
             raise RoundtripError("Select a .pbip entry point.")
@@ -342,6 +342,7 @@ class Project:
         }
         self.files = {"report": {}, "model": {}}
         self.omitted = {"report": {}, "model": {}}
+        self.include_text = include_text
         self.add_file("model", self.entry)
         self.inventory("report", self.report)
         if self.model:
@@ -354,7 +355,7 @@ class Project:
         name = self.relative(path)
         path_key(name)
         raw = read_project_file(path)
-        text = None if inventory_only else decode_text(raw, name)
+        text = decode_text(raw, name) if self.include_text and not inventory_only else None
         original_values = {}
         if text is not None:
             text, original_values = protect(text, name)
@@ -391,6 +392,8 @@ class Project:
                     self.add_file(section, path, inventory_only=local_data)
 
     def index(self, section):
+        if not self.include_text:
+            raise ValueError("An export index requires text and protection metadata.")
         return {
             "project": self.info,
             "files": {

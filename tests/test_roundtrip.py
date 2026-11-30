@@ -23,7 +23,7 @@ sys.path.insert(0, str(ENGINE))
 from edit_reply import read_exports, restore_content
 from project_text import ProjectFile, RoundtripError, json_text, parse_response, protect
 from report_references import layout_issues
-from roundtrip import REPORT_QUALITY_ADVISORIES, command, require_no_new, validator
+from roundtrip import REPORT_QUALITY_ADVISORIES, command, require_no_new, run, validator
 
 
 MODEL = "Fixture.SemanticModel/definition/"
@@ -74,26 +74,53 @@ def reply(target, identifier, operations, section=None):
 
 
 class SafetyTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'The inherited-output timeout occurs on Windows.')
+    def test_tool_timeout_returns_when_a_child_inherits_output(self):
+        script = ('import subprocess, sys, time; '
+                  'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+                  'time.sleep(30)')
+        started = time.monotonic()
+        with patch('roundtrip.command', return_value=[sys.executable, '-c', script]):
+            with self.assertRaisesRegex(RoundtripError, 'did not finish in 2 seconds'):
+                run('test wrapper', [], Path.cwd(), timeout=2)
+        self.assertLess(time.monotonic() - started, 10)
+
     def test_review_advisories_preserve_the_schema_validation_gate(self):
         qa = ('VISUAL_OVERLAP', 'Fixture.Report/definition/pages/id/page.json', '', '')
+        field_count = ('TOO_MANY_FIELDS', 'Fixture.Report/definition/pages/id/visuals/v/visual.json', '', '')
         schema = ('SCHEMA_DEGRADED', 'Fixture.Report/definition/pages/id/visuals/v/visual.json', '', '')
         with redirect_stdout(StringIO()) as log:
-            require_no_new('pbir validate --all', Counter(), Counter([qa]), advisory_codes=REPORT_QUALITY_ADVISORIES)
+            require_no_new('pbir validate --all', Counter(), Counter([qa, field_count]),
+                           advisory_codes=REPORT_QUALITY_ADVISORIES)
             with self.assertRaisesRegex(RoundtripError, 'SCHEMA_DEGRADED'):
                 require_no_new('pbir validate --all', Counter(), Counter([qa, schema]),
                                advisory_codes=REPORT_QUALITY_ADVISORIES)
             with self.assertRaisesRegex(RoundtripError, 'VISUAL_OVERLAP'):
                 require_no_new('pbir validate --all', Counter(), Counter([qa]))
         self.assertIn('VISUAL_OVERLAP', log.getvalue())
+        self.assertIn('TOO_MANY_FIELDS', log.getvalue())
 
     def test_pbir_validation_requests_exact_schemas_and_reports_visual_path(self):
         base = Path('fixture')
         report = base / 'Fixture.Report'
         warning = {'code': 'SCHEMA_DEGRADED', 'location': 'p/v/visual.json', 'message': 'fallback'}
         with patch('roundtrip.tool_json', return_value=({'schema_valid': True, 'warnings': [warning], 'errors': []}, 0)) as cli:
-            diagnostics, _ = validator(report, base, 'pbir', '--all')
+            diagnostics, _ = validator(report, base, 'pbir', '--all', download_schemas=True)
+        cli.assert_called_once()
         self.assertIn('--allow-download-schemas', cli.call_args.args[1])
         self.assertIn(('SCHEMA_DEGRADED', 'Fixture.Report/definition/pages/p/visuals/v/visual.json', '', 'fallback'), diagnostics)
+
+    def test_pbir_rechecks_schema_when_comprehensive_validation_fails(self):
+        base = Path('fixture')
+        report = base / 'Fixture.Report'
+        error = {'code': 'SCHEMA_ERROR', 'location': 'report.json', 'message': 'invalid schema'}
+        failed = {'schema_valid': False, 'warnings': [], 'errors': [error]}
+        with patch('roundtrip.tool_json', return_value=(failed, 1)) as cli:
+            with self.assertRaisesRegex(RoundtripError, 'Fixture.Report/definition/report.json: SCHEMA_ERROR'):
+                validator(report, base, 'pbir', '--all')
+        self.assertEqual(cli.call_count, 2)
+        self.assertIn('--all', cli.call_args_list[0].args[1])
+        self.assertNotIn('--all', cli.call_args_list[1].args[1])
 
     def test_reply_accepts_blank_lines_between_operations(self):
         header = '@@PBIP ' + json_text({'id': 'a' * 64, 'mode': 'changes', 'version': 2})
@@ -290,6 +317,15 @@ class RoundTripTests(unittest.TestCase):
         result = self.preview(self.response(("DELETE", path, None)))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"Missing required report definition {path}.", output(result))
+        self.assertFalse(self.working.exists())
+
+    def test_preview_blocks_invalid_visual_schema(self):
+        operation, path, body = self.title_operation
+        visual = json.loads(body)
+        visual['position']['x'] = 'wrong type'
+        result = self.preview(self.response((operation, path, json_text(visual))))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('Review token', result.stdout)
         self.assertFalse(self.working.exists())
 
     def test_stale_source_and_reply_after_preview(self):

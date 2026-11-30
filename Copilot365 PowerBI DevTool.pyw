@@ -116,6 +116,8 @@ def execute(job, events):
                             review_token = event["review_token"]
                         if "instructions" in event:
                             instructions = event["instructions"]
+                        if "status" in event:
+                            events.put(("status", event["status"]))
                     else:
                         events.put(("line", line))
                 ok = process.wait() == 0
@@ -536,6 +538,8 @@ class DevTool:
                 if kind == "line":
                     self.write_log(data, error=data.startswith("Stopped."),
                                    change=data.startswith(("ADD ", "REPLACE ", "RENAME ", "DELETE ")))
+                elif kind == "status":
+                    self.status_text.set(data)
                 else:
                     self.finish(*data)
         except Empty:

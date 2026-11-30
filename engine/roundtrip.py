@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from difflib import unified_diff
 import os
 import ntpath
@@ -23,7 +24,10 @@ from edit_reply import check_source, instructions, list_names, load_edits, read_
 from report_references import compare_references
 
 SCRIPTS = Path(__file__).resolve().parent
-REPORT_QUALITY_ADVISORIES = frozenset({"TOO_MANY_VISUALS", "VISUAL_LEVEL_FILTERS", "VISUAL_OVERLAP"})
+REPORT_QUALITY_ADVISORIES = frozenset({
+    "TOO_MANY_FIELDS", "TOO_MANY_VISUALS", "VISUAL_LEVEL_FILTERS", "VISUAL_OVERLAP",
+})
+PREVIEW_REPORT_CHECKS = "--fields --qa"
 
 
 def command(name):
@@ -44,16 +48,32 @@ def command(name):
 
 
 def run(name, args, cwd, timeout=120):
-    try:
-        return subprocess.run(
-            [*command(name), *map(str, args)], cwd=cwd, capture_output=True,
-            encoding="utf-8", errors="replace", timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
-                 "NO_COLOR": "1", "PYTHONUTF8": "1"},
-        )
-    except subprocess.TimeoutExpired:
-        raise RoundtripError(f"{name} did not finish in {timeout} seconds.") from None
+    arguments = [*command(name), *map(str, args)]
+    hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
+           "NO_COLOR": "1", "PYTHONUTF8": "1"}
+    # File-backed output lets a timeout return even if a child inherited the tool's handles.
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(arguments, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
+                              stderr=errors, creationflags=hidden, env=env) as process:
+            try:
+                code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt" and process.poll() is None:
+                    taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+                    try:
+                        subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       creationflags=hidden, timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if process.poll() is None:
+                    process.kill()
+                raise RoundtripError(f"{name} did not finish in {timeout} seconds.") from None
+        output.seek(0)
+        errors.seek(0)
+        return subprocess.CompletedProcess(arguments, code, output.read().decode("utf-8", "replace"),
+                                           errors.read().decode("utf-8", "replace"))
 
 
 def tool_json(name, args, cwd, label):
@@ -65,6 +85,11 @@ def tool_json(name, args, cwd, label):
     if not isinstance(result, dict):
         raise RoundtripError(f"{label} returned an unexpected result.")
     return result, response.returncode
+
+
+def progress(message):
+    if os.environ.get("PBIP_DEVTOOL_EVENTS") == "1":
+        print("@@DEVTOOL " + json_text({"status": message}), flush=True)
 
 
 def do_export(project, destination):
@@ -160,7 +185,11 @@ def copy_project(project, destination):
             target.write_bytes(item.raw)
 
 
-def validator(report, base, which, mode=""):
+def project_bytes(project):
+    return {path: item.raw for files in project.files.values() for path, item in files.items()}
+
+
+def validator(report, base, which, mode="", *, download_schemas=False):
     report_relative = report.relative_to(base).as_posix()
     if which == "author":
         label = "powerbi-report-author validate"
@@ -171,9 +200,9 @@ def validator(report, base, which, mode=""):
         entries = ((code, item) for code, group in data["diagnostics"].items() for item in group["items"])
     else:
         label = "pbir validate" + (f" {mode}" if mode else "")
-        args = ["validate", report, "--json", "--allow-download-schemas"]
-        if mode:
-            args.append(mode)
+        args = ["validate", report, "--json", *mode.split()]
+        if download_schemas:
+            args.append("--allow-download-schemas")
         result, status = tool_json("pbir", args, base, label)
         if "schema_valid" not in result or "errors" not in result or "warnings" not in result:
             raise RoundtripError(f"{label} did not validate this report format.")
@@ -205,6 +234,10 @@ def validator(report, base, which, mode=""):
 
     diagnostics = Counter((code, location(item), str(item.get("path", "")),
                            relative_message(item.get("message", ""))) for code, item in entries)
+    if mode and which == "pbir" and (status or not result["schema_valid"] or result["errors"]):
+        # A failed comprehensive check can include diagnostics from field or quality checks.
+        # Isolate the required schema and structure gate before comparing those diagnostics.
+        validator(report, base, "pbir", download_schemas=download_schemas)
     if which == "pbir" and not mode and (status or not result["schema_valid"] or result["errors"]):
         errors = Counter((item.get("code", "UNKNOWN"), location(item), str(item.get("path", "")), "")
                          for item in result["errors"])
@@ -341,34 +374,50 @@ def stage_model(project, edits, work, support):
     return before["fields"], after["fields"], expected
 
 
-def stage_changes(project, edits, work, support):
+def stage_changes(project, edits, work, support, *, comprehensive):
+    baseline = support / "baseline"
+    copy_project(project, baseline)
     copy_project(project, work)
-    report = work / project.info["report"]
-    report_before = validator(report, work, "author")[0]
-    all_before, _ = validator(report, work, "pbir", "--all")
-    validator(report, work, "pbir")
+    report_folder = project.info["report"]
+    report = work / report_folder
+    saved_report = baseline / report_folder
+    pbir_mode = "--all" if comprehensive else PREVIEW_REPORT_CHECKS
+    progress("Validating the saved report and staging the proposed edits...")
     report_edits = write_edits(work, [edit for edit in edits if edit.section == "report"])
     for name in ("version.json", "report.json", "pages/pages.json"):
         path = report / "definition" / name
         if not path.is_file():
             raise RoundtripError(f"Missing required report definition {path.relative_to(work).as_posix()}.")
-    original_fields, finished_fields, expected = stage_model(project, [edit for edit in edits if edit.section == "model"], work, support)
-    expected.update(report_edits)
-    validator(report, work, "pbir")
-    after = Project(work / project.entry.name)
+    with ThreadPoolExecutor(max_workers=4) as validators:
+        saved_author = validators.submit(validator, saved_report, baseline, "author")
+        saved_pbir = validators.submit(validator, saved_report, baseline, "pbir", pbir_mode)
+        model_edits = [edit for edit in edits if edit.section == "model"]
+        original_fields, finished_fields, expected = stage_model(project, model_edits, work, support)
+        expected.update(report_edits)
+        progress("Running comprehensive report checks..." if comprehensive else
+                 "Checking the proposed report and field bindings...")
+        staged_author = validators.submit(validator, report, work, "author")
+        staged_pbir = validators.submit(validator, report, work, "pbir", pbir_mode)
+        report_before, _ = saved_author.result()
+        pbir_before, _ = saved_pbir.result()
+        report_after, _ = staged_author.result()
+        pbir_after, pbir_data = staged_pbir.result()
+    if comprehensive and any(issue[0] == "SCHEMA_DEGRADED" for issue in pbir_after - pbir_before):
+        progress("Downloading exact report schemas for the new diagnostics...")
+        pbir_before, _ = validator(saved_report, baseline, "pbir", pbir_mode, download_schemas=True)
+        pbir_after, pbir_data = validator(report, work, "pbir", pbir_mode, download_schemas=True)
+    after = Project(work / project.entry.name, include_text=False)
     compare_references(project, after, original_fields, finished_fields)
-    require_no_new("powerbi-report-author validate", report_before, validator(report, work, "author")[0])
-    all_after, all_data = validator(report, work, "pbir", "--all")
-    error_codes = {item["code"] for item in all_data["errors"]}
-    require_no_new("pbir validate --all", all_before, all_after,
+    require_no_new("powerbi-report-author validate", report_before, report_after)
+    error_codes = {item["code"] for item in pbir_data["errors"]}
+    require_no_new(f"pbir validate {pbir_mode}", pbir_before, pbir_after,
                    advisory_codes=REPORT_QUALITY_ADVISORIES - error_codes)
-    if all_data.get("model_loaded"):
-        print(f"pbir checked {all_data.get('fields_checked', 0)} report field references.")
+    if pbir_data.get("model_loaded"):
+        print(f"pbir checked {pbir_data.get('fields_checked', 0)} report field references.")
     if finished_fields is None:
         print("The original report bindings were preserved. A local TMDL model was unavailable for binding validation.")
-    starting = {path: item.raw for files in project.files.values() for path, item in files.items()}
-    verified = Project(work / project.entry.name)
-    actual = {path: item.raw for files in verified.files.values() for path, item in files.items()}
+    starting = project_bytes(project)
+    actual = project_bytes(after)
     intended = starting.copy()
     for path, body in expected.items():
         if body is None:
@@ -423,6 +472,7 @@ def promote(staging, working, previous_identity):
 
 
 def do_import(project, args):
+    progress("Comparing the reply with the original exports...")
     exports = read_exports(args.exports)
     edits, review = load_edits(project, exports, args.response)
     print("The local project files match the export fingerprints.")
@@ -433,40 +483,46 @@ def do_import(project, args):
     previous_identity = working_identity(working)
     print(f"Source directory {project.root}")
     print(f"Working directory {working}")
-    status, recoverable = git_info(project, args.disposable)
-    print(status)
     if args.action == "apply":
         if args.review_token != review:
             raise RoundtripError("The Copilot replies or original exports changed after preview. Preview them again before applying.")
         if previous_identity is not None and not args.replace_working:
             raise RoundtripError("A sibling working copy already exists. Ask the user whether to use it.")
+        progress("Checking the source Git checkpoint...")
+        status, recoverable = git_info(project, args.disposable)
+        print(status)
         if not recoverable and not args.checkpoint_reviewed:
             raise RoundtripError("Remote recovery is unverified. Ask whether to create and push a checkpoint before applying.")
-    else:
-        if previous_identity is not None:
-            print("A sibling working copy already exists and requires a decision before apply.")
-        if not recoverable:
-            print("Remote recovery is unverified. A checkpoint decision is required before apply.")
+    elif previous_identity is not None:
+        print("A sibling working copy already exists and requires a decision before apply.")
     if not edits and args.action == "apply":
         raise RoundtripError("The replies contain no definition changes to apply.")
     if project.info["reportFormat"] != "PBIR":
         raise RoundtripError(f"The installed validators cannot validate this {project.info['reportFormat']} project for handoff.")
     for edit in edits:
         preview_edit(edit)
-    original_indexes = project.snapshot()
     with tempfile.TemporaryDirectory(prefix="pbip-roundtrip-") as support_path:
         support = Path(support_path)
         if args.action == "preview":
             work = support / "project"
             work.mkdir()
-            stage_changes(project, edits, work, support)
+            with ThreadPoolExecutor(max_workers=1) as checks:
+                checkpoint = checks.submit(git_info, project, args.disposable)
+                stage_changes(project, edits, work, support, comprehensive=False)
+                if not checkpoint.done():
+                    progress("Checking the source Git checkpoint...")
+                status, recoverable = checkpoint.result()
+            print(status)
+            if not recoverable:
+                print("Remote recovery is unverified. A checkpoint decision is required before apply.")
             print("Preview succeeded. The installed tools validated the complete change set in a temporary project.")
         else:
             with tempfile.TemporaryDirectory(prefix=".pbip-roundtrip-", dir=working.parent) as transaction:
                 work = Path(transaction) / "project"
                 work.mkdir()
-                stage_changes(project, edits, work, support)
-                if export_id(Project(project.entry).snapshot()) != export_id(original_indexes):
+                stage_changes(project, edits, work, support, comprehensive=True)
+                current = Project(project.entry, include_text=False)
+                if current.info != project.info or project_bytes(current) != project_bytes(project):
                     raise RoundtripError("The source changed during staging. No working copy was promoted.")
                 promote(work, working, previous_identity)
             print(f"Validated working entry point {working / project.entry.name}")
