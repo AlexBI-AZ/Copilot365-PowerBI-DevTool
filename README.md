@@ -4,6 +4,10 @@
 
 Use this Windows app to edit a saved Power BI Project through two text files. Export the project, attach the files in Microsoft Copilot, and return the edited files to the app for preview and validation.
 
+## Quick walkthrough
+
+Save the project in Power BI Desktop, then select its `.pbip` file in the DevTool and click **Export two files**. Attach both exports in Microsoft Copilot and paste the example prompt below, using the page, visual, and coordinates from your report. Save Copilot’s reply as a new `.txt` file and keep the original exports in their folder. Back in the DevTool, choose the reply under **Choose replies...** and click **Preview edits**. If the preview matches your request, click **Apply and open** to validate and open the sibling `-working` copy. Check the visual in Power BI Desktop.
+
 ## First-time setup
 
 1. Download or clone this repository and keep its files together.
@@ -27,17 +31,23 @@ The original project supplies binary assets such as images and visual packages d
 
 ## Edit in Microsoft Copilot
 
-1. Attach the two exported files and describe the change you want. For example, ask to move a visual or update the expression of an existing measure.
-2. Ask Copilot to follow the editing instructions at the top of each file and return a **changes-only** reply with a complete replacement block for every file it edits. A complete edited copy of an export also works.
-3. Save the replies as one or two separate `.txt` files. Keep the two original exports in their folder.
-
-Example request
+Attach `01-report-visuals.txt` and `02-model-and-project.txt`. Paste the prompt below and replace the example page, visual, and coordinates with your own.
 
 ```text
-Move the Revenue card on the Overview page to x = 220, y = 145.
-Follow the header instructions and return a changes-only reply
-containing the complete replacement block for the card's file.
+Use both attached exports to find the Revenue card on the Overview page.
+Set x to 220 and y to 145. Limit the edit to those two coordinates.
+
+Return one plain-text, changes-only reply per section you edit. Start
+each reply with that section's @@PBIP header. Keep its ID, version,
+and section, and set its mode to "changes". Include an @@PBIP REPLACE
+block with the exact indexed path and complete content for each edited
+file. Preserve all protected tokens. Close each block with @@PBIP END
+and end the reply with @@PBIP FINISH.
 ```
+
+For a measure edit, give Copilot the table name, the existing measure name, and the desired formula in the first two lines instead. The same reply format applies for the model section.
+
+Save each edited section as its own `.txt` file, such as `01-report-reply.txt` or `02-model-reply.txt`. If Copilot replies inline, copy from the `@@PBIP` header through `@@PBIP FINISH` into the file. A complete edited copy of an export also works. Keep the two original exports in their folder.
 
 ## Preview and apply
 
